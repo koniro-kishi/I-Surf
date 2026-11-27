@@ -15,6 +15,10 @@
 #include <ArduinoJson.h>
 #include <algorithm>
 #include <freertos/semphr.h>
+#include <Wire.h>
+#include <RTClib.h>
+#include <esp_sntp.h>
+#include <sys/time.h>
 
 /* =====================================================
    CONFIGURATION
@@ -74,6 +78,12 @@
 #define DUMMY_MISTING                    // comment out when the real misting slave exists
 #define DUMMY_MIST_TEMP     28.0f        // dummy misting air temperature (C)
 #define MIN_VALID_EPOCH     1700000000UL // clock counts as set by NTP after Nov 2023
+
+// RTC DS1307 (cold-boot fallback)
+#define RTC_MAGIC_ADDR          0      // NVRAM offset (0..55)
+#define RTC_MAGIC_0             0xA5
+#define RTC_MAGIC_1             0x5A
+#define RTC_RESYNC_THRESHOLD_S  2      // write RTC only if |NTP - RTC| >= this
 
 // History aggregation
 #define HIST_BUCKET_MIN      1     // bucket length (minutes), aligned to wall clock
@@ -365,6 +375,11 @@ WifiState lastHandledFlag = WifiState::IDLE;
 
 const char* ntpServer = "pool.ntp.org";
 const char* tzInfo = "WIB-7";     // POSIX TZ:
+RTC_DS1307 rtcChip;
+bool rtcPresent = false;             // chip answered on I2C
+bool rtcTrusted = false;             // marker valid: RTC was set from NTP at least once
+volatile bool ntpSynced = false;     // >= 1 SNTP sync since boot
+volatile bool ntpSyncEvent = false;  // raised by SNTP callback, consumed in loop()
 
 
 // read queue
@@ -536,6 +551,79 @@ void printTimestamp() {
   if (formatTimestamp(time(nullptr), buf, sizeof(buf))) {
     Serial.printf("Timestamp: %s\n", buf);
   }
+}
+
+// ---- RTC DS1307 ----
+// I2C is only touched from loop() (same as the LCD). The SNTP callback only raises flags.
+
+static void onNtpSync(struct timeval *tv) {   // runs in tcpip task: flags only
+  ntpSynced = true;
+  ntpSyncEvent = true;
+}
+
+static bool rtcMarkerValid() {
+  uint8_t m[2] = {0, 0};
+  rtcChip.readnvram(m, 2, RTC_MAGIC_ADDR);
+  return m[0] == RTC_MAGIC_0 && m[1] == RTC_MAGIC_1;
+}
+
+static void rtcWriteMarker() {
+  uint8_t m[2] = {RTC_MAGIC_0, RTC_MAGIC_1};
+  rtcChip.writenvram(RTC_MAGIC_ADDR, m, 2);
+}
+
+// Once in setup(), after lcd.init() and before setupWifi().
+// Seeds the system clock from the RTC only if the RTC was set from NTP before.
+void initRtc() {
+  if (!rtcChip.begin()) {
+    Serial.println("RTC: not found. Cold-boot fallback disabled.");
+    return;
+  }
+  rtcPresent = true;
+
+  if (!rtcChip.isrunning() || !rtcMarkerValid()) {
+    Serial.println("RTC: not trusted (never set from NTP, or battery lost). Waiting for NTP.");
+    return;
+  }
+
+  uint32_t t = rtcChip.now().unixtime();   // UTC
+  if (t < MIN_VALID_EPOCH) {
+    Serial.printf("RTC: invalid epoch %lu. Ignored.\n", (unsigned long)t);
+    return;
+  }
+
+  rtcTrusted = true;
+  struct timeval tv = {(time_t)t, 0};
+  settimeofday(&tv, nullptr);
+  Serial.printf("RTC: system clock seeded from RTC (epoch %lu)\n", (unsigned long)t);
+}
+
+// Every loop(): write RTC after an SNTP sync if marker is missing or drift >= threshold.
+void rtcMaintain() {
+  if (!ntpSyncEvent) return;
+  ntpSyncEvent = false;
+  if (!rtcPresent) return;
+
+  time_t now = time(nullptr);
+  if (now < (time_t)MIN_VALID_EPOCH) return;
+
+  if (rtcTrusted) {
+    int64_t diff = (int64_t)now - (int64_t)rtcChip.now().unixtime();
+    if (diff > -RTC_RESYNC_THRESHOLD_S && diff < RTC_RESYNC_THRESHOLD_S) return;
+    Serial.printf("RTC: off by %lld s from NTP, adjusting.\n", (long long)diff);
+  } else {
+    Serial.println("RTC: first set from NTP.");
+  }
+
+  rtcChip.adjust(DateTime((uint32_t)now));   // UTC
+  rtcWriteMarker();                          // marker last: power loss in between = untrusted
+  rtcTrusted = true;
+}
+
+const char *timeSourceName() {
+  if (ntpSynced) return "NTP";
+  if (rtcTrusted && isTimeValid()) return "RTC";
+  return "none";
 }
 
 // Print one line of string in both serial and LCD
@@ -1968,6 +2056,7 @@ static void cmdDummyTick() {
 // One step of the command path; called every cloudTask iteration.
 static void cloudCommandStep() {
   if (wifiFlag != WifiState::CONNECTED) return;
+  if (!ntpSynced) return;
 
   static unsigned long lastPoll = 0;
   static bool cleaned = false;
@@ -2414,6 +2503,11 @@ void setup() {
   lcd.init();
   lcd.backlight();
 
+  setenv("TZ", tzInfo, 1);      // WIB also while offline (configTzTime only runs on GOT_IP)
+  tzset();
+  sntp_set_time_sync_notification_cb(onNtpSync);
+  initRtc();
+
   // false = dont automatically format if mount failed
   if (LittleFS.begin(false)) {
     loadCloudConfig();
@@ -2529,6 +2623,8 @@ void loop() {
   histMaintain();
   histUploadTick();
 
+  rtcMaintain();
+
   static unsigned long lastPolling = 0;
   static unsigned long lastStatus = 0;
 
@@ -2542,6 +2638,9 @@ void loop() {
     Serial.println("\n=== MASTER STATUS ===");
     
     printTimestamp();
+
+    Serial.printf("Time source: %s | RTC: %s\n", timeSourceName(),
+              !rtcPresent ? "absent" : (rtcTrusted ? "trusted" : "untrusted"));
 
     Serial.printf("Registered slaves: %d\n", slaves.size());
 

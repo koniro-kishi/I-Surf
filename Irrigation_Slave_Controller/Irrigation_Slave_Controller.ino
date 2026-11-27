@@ -14,6 +14,8 @@
 #include <stdarg.h>
 #include <OneWire.h>
 #include <DallasTemperature.h>
+#include <Wire.h>
+#include <RTClib.h>
 
 /* === DEFINITIONS === */
 
@@ -62,6 +64,7 @@
 
 // Schedule (NVS)
 #define NVS_SCHEDULE_NAMESPACE "saved_schedules"   // 15 karakter = batas NVS
+#undef SECONDS_PER_DAY   // RTClib defines it as 86400L; keep the unsigned one below
 #define SECONDS_PER_DAY        86400UL
 #define FERT_CYCLE_DAYS          4        // Pump selection by day: day % FERT_CYCLE_DAYS == 0 -> fertigation, otherwise water (1 fert + 3 water)         
 static_assert(sizeof(NVS_SCHEDULE_NAMESPACE) - 1 <= 15, "NVS namespace max 15 chars");
@@ -70,6 +73,12 @@ static_assert(sizeof(NVS_SCHEDULE_NAMESPACE) - 1 <= 15, "NVS namespace max 15 ch
 #define TIME_RESYNC_THRESHOLD_MS 2000     // epoch baru diterapkan hanya jika selisih >= ini
 #define MIN_VALID_EPOCH          1700000000UL   // samakan dengan master
 #define WIB_OFFSET_S             25200L   // UTC+7, tanpa DST
+// RTC DS1307 (cold-boot fallback, stores UTC)
+#define RTC_MAGIC_ADDR          0              // NVRAM offset (0..55)
+#define RTC_MAGIC_0             0xA5
+#define RTC_MAGIC_1             0x5A
+#define RTC_RESYNC_THRESHOLD_S  2              // write RTC only if |slave clock - RTC| >= this
+#define RTC_SYNC_INT_MS         21600000UL     // 6 h
 #define HM(h, m) ((uint32_t)(h) * 3600UL + (uint32_t)(m) * 60UL)
 
 
@@ -521,6 +530,10 @@ void searchMasterStep() {
 portMUX_TYPE timeMux = portMUX_INITIALIZER_UNLOCKED;
 int64_t timeOffsetMs = 0;     // epoch_UTC_ms - uptime_ms
 bool    timeSynced   = false;
+enum TimeSource : uint8_t { TS_NONE = 0, TS_RTC, TS_MASTER };
+TimeSource timeSource = TS_NONE;          // guarded by timeMux
+volatile bool masterEpochFresh = false;   // valid master epoch received since the last trigger
+volatile bool rtcSyncWanted    = false;   // set by master_confirm and by the 6 h timer
 
 int64_t uptimeMs() { return esp_timer_get_time() / 1000; }
 
@@ -529,22 +542,29 @@ void syncTime(uint32_t epoch, int64_t rxMs) {
   if (epoch < MIN_VALID_EPOCH) return;   // master time is invalid
 
   int64_t newOffset = (int64_t)epoch * 1000 - rxMs;
-  bool applied, first;
+  bool applied, first, wasSynced;
   int64_t diff;
 
   portENTER_CRITICAL(&timeMux);
-  first = !timeSynced;
+  wasSynced = timeSynced;
+  first = (timeSource != TS_MASTER);     // first master epoch since boot (clock may come from the RTC)
   diff = newOffset - timeOffsetMs;
-  applied = first || diff >= TIME_RESYNC_THRESHOLD_MS || diff <= -TIME_RESYNC_THRESHOLD_MS;
+  applied = !wasSynced || diff >= TIME_RESYNC_THRESHOLD_MS || diff <= -TIME_RESYNC_THRESHOLD_MS;
   if (applied) {
     timeOffsetMs = newOffset;
     timeSynced = true;
   }
+  timeSource = TS_MASTER;
   portEXIT_CRITICAL(&timeMux);
+  if (applied) rtcSyncWanted = true;   // clock just stepped (RTC may now be stale): re-check it
+  masterEpochFresh = true;
 
-  if (applied) {
-    if (first) slog("TIME", "first sync from master");
-    else slog("TIME", "resync step %lld ms", (long long)diff);
+  if (first) {
+    if (!wasSynced) slog("TIME", "first sync from master");
+    else if (applied) slog("TIME", "first sync from master, RTC clock stepped %lld ms", (long long)diff);
+    else slog("TIME", "first sync from master, RTC clock within %lld ms", (long long)diff);
+  } else if (applied) {
+    slog("TIME", "resync step %lld ms", (long long)diff);
   }
 }
 
@@ -570,6 +590,99 @@ int32_t getLocalDayNumber() {
   return t < 0 ? -1 : (int32_t)(t / (int64_t)SECONDS_PER_DAY);
 }
 
+
+/* === RTC (DS1307, UTC) === */
+
+// I2C is only touched from setup()/loop(), never from the ESP-NOW callback.
+RTC_DS1307 rtcChip;
+bool rtcPresent = false;     // chip answered on I2C
+bool rtcTrusted = false;     // marker valid: RTC was set from master time at least once
+
+static bool rtcMarkerValid() {
+  uint8_t m[2] = {0, 0};
+  rtcChip.readnvram(m, 2, RTC_MAGIC_ADDR);
+  return m[0] == RTC_MAGIC_0 && m[1] == RTC_MAGIC_1;
+}
+
+static void rtcWriteMarker() {
+  uint8_t m[2] = {RTC_MAGIC_0, RTC_MAGIC_1};
+  rtcChip.writenvram(RTC_MAGIC_ADDR, m, 2);
+}
+
+// UTC epoch (second) of the running clock, -1 if not synced
+int64_t getUtcEpoch() {
+  int64_t t = getLocalEpoch();
+  return t < 0 ? -1 : t - WIB_OFFSET_S;
+}
+
+const char *timeSourceName() {
+  portENTER_CRITICAL(&timeMux);
+  TimeSource src = timeSource;
+  portEXIT_CRITICAL(&timeMux);
+  return src == TS_MASTER ? "master" : (src == TS_RTC ? "RTC" : "none");
+}
+
+const char *rtcStateName() {
+  return !rtcPresent ? "absent" : (rtcTrusted ? "trusted" : "untrusted");
+}
+
+// Once in setup(), before ESP-NOW starts. Seeds the clock only if the RTC was set from master time before.
+void initRtc() {
+  if (!rtcChip.begin()) {
+    slogw("RTC", "not found. Cold-boot fallback disabled.");
+    return;
+  }
+  rtcPresent = true;
+
+  if (!rtcChip.isrunning() || !rtcMarkerValid()) {
+    slog("RTC", "not trusted (never set from master, or battery lost). Waiting for master.");
+    return;
+  }
+
+  uint32_t t = rtcChip.now().unixtime();   // UTC
+  if (t < MIN_VALID_EPOCH) {
+    slogw("RTC", "invalid epoch %lu. Ignored.", (unsigned long)t);
+    return;
+  }
+
+  int64_t off = (int64_t)t * 1000 - uptimeMs();
+  portENTER_CRITICAL(&timeMux);
+  timeOffsetMs = off;
+  timeSynced = true;
+  timeSource = TS_RTC;
+  portEXIT_CRITICAL(&timeMux);
+  rtcTrusted = true;
+  slog("RTC", "clock seeded from RTC (epoch %lu)", (unsigned long)t);
+}
+
+// Every loop(). RTC is written from master time: on each master_confirm and every RTC_SYNC_INT_MS,
+// only if the marker is missing or the drift is >= RTC_RESYNC_THRESHOLD_S.
+void rtcMaintain() {
+  static unsigned long lastSync = 0;
+  if (!rtcPresent) return;
+
+  if (millis() - lastSync >= RTC_SYNC_INT_MS) rtcSyncWanted = true;
+  // needs a master epoch received after the trigger (master_confirm carries no epoch)
+  if (!rtcSyncWanted || !masterEpochFresh || !master_found) return;
+  rtcSyncWanted = false;
+  masterEpochFresh = false;
+  lastSync = millis();
+
+  int64_t now = getUtcEpoch();
+  if (now < (int64_t)MIN_VALID_EPOCH) return;
+
+  if (rtcTrusted) {
+    int64_t diff = now - (int64_t)rtcChip.now().unixtime();
+    if (diff > -RTC_RESYNC_THRESHOLD_S && diff < RTC_RESYNC_THRESHOLD_S) return;
+    slog("RTC", "off by %lld s from master time, adjusting", (long long)diff);
+  } else {
+    slog("RTC", "first set from master time");
+  }
+
+  rtcChip.adjust(DateTime((uint32_t)now));   // UTC
+  rtcWriteMarker();                          // marker last: power loss in between = untrusted
+  rtcTrusted = true;
+}
 
 
 /* === LOGGING === */
@@ -983,8 +1096,9 @@ void printStatus() {
   wifi_second_chan_t sec;
   esp_wifi_get_channel(&pri, &sec);
 
-  slog("STATUS", "master %s | id %d | ch %d | next %s | pump %s (%s)",
-    mac, slaveID, pri, nxt, (isExecutingSchedule || isExecutingInstant) ? "ON" : "OFF", reservoirName(todayReservoir));
+  slog("STATUS", "master %s | id %d | ch %d | next %s | pump %s (%s) | time %s | RTC %s",
+    mac, slaveID, pri, nxt, (isExecutingSchedule || isExecutingInstant) ? "ON" : "OFF", reservoirName(todayReservoir),
+    timeSourceName(), rtcStateName());
 
   SlaveState s;
   portENTER_CRITICAL(&stateMux);
@@ -1025,6 +1139,8 @@ void onMasterConfirm(const uint8_t *incomingData, int len, const uint8_t *sender
   lastRequestTime = millis();   // grace period after (re)registration
   master_found = true;
   received_confirm = true;
+  masterEpochFresh = false;   // wait for an epoch received after this confirm
+  rtcSyncWanted = true;       // RTC check on every (re)registration
 
   char mac[18];
   macToStr(master_mac, mac);
@@ -1205,6 +1321,8 @@ void setup() {
   delay(1000);
 
   slog("BOOT", "irrigation slave starting");
+  
+  initRtc();
 
   schedules.reserve(8);
   initSchedules();
@@ -1308,6 +1426,7 @@ void loop() {
   }
 
   maintainSchedule();
+  rtcMaintain();
   processCommands();
   maintainStat();
 
