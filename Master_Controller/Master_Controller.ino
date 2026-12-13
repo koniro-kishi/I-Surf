@@ -1617,13 +1617,11 @@ bool cloudSignIn() {
   return false;
 }
 
-// PATCH <path>.json. true on HTTP 200/204. httpCode (optional) receives the HTTP status (0 = never sent).
-// resetAuthOn401 = true  : /latest. A 401 clears the token and starts the sign-in backoff.
-// resetAuthOn401 = false : /history. A 401 can be a rules rejection, so it must not disturb the token or block /latest.
 // Generic RTDB REST call. pathQuery starts with "/", e.g. "/latest.json?print=silent".
 // Returns the HTTP code, or a negative number on a transport/auth problem.
-// 401 handling is the same as before: drop the token and back off.
-int cloudHttp(const char *method, const String &pathQuery, const char *body, String *resp) {
+// resetAuthOn401 = true  : /latest, /commands, /configEdits, /slaves. A 401 clears the token and starts the sign-in backoff.
+// resetAuthOn401 = false : /history. A 401 can be a rules rejection, so it must not disturb the token or block other paths.
+int cloudHttp(const char *method, const String &pathQuery, const char *body, String *resp, bool resetAuthOn401) {
   bool tokenOk = cloudToken.length() > 0 && (millis() - cloudTokenAt) < cloudTokenTtlMs;
   if (!tokenOk && !cloudSignIn()) return -1000;
 
@@ -1650,13 +1648,17 @@ int cloudHttp(const char *method, const String &pathQuery, const char *body, Str
   if (dt > CLOUD_SLOW_MS) Serial.printf("Cloud: slow request %s %s: %lu ms (HTTP %d)\n", method, pathQuery.c_str(), dt, code);
 
   if (code < 0) dbClient.stop();   // broken connection -> reopened on the next request
-  if (code == 401) {
+  if (code == 401 && resetAuthOn401) {
     // 401 may mean expired token OR denied by rules; do not sign in every cycle
     cloudToken = "";
     cloudLastFail = millis();
     cloudRetryDelay = SIGNIN_RETRY_MS;
   }
   return code;
+}
+
+int cloudHttp(const char *method, const String &pathQuery, const char *body, String *resp) {
+  return cloudHttp(method, pathQuery, body, resp, true);
 }
 
 // PATCH /latest.json. true if succeeded.
@@ -1668,6 +1670,22 @@ bool cloudPatchLatest(const char *payload) {
     return true;
   }
   Serial.printf("Cloud: PATCH latest failed (HTTP %d) %s\n", code, err.c_str());
+  return false;
+}
+
+// PATCH /history/slaveN.json. true on HTTP 200/204. httpCode (optional) receives the HTTP status (or <0 on transport/auth error).
+bool cloudPatchHistory(uint8_t slaveID, const char *payload, int *httpCode) {
+  char path[48];
+  snprintf(path, sizeof(path), "/history/slave%u.json?print=silent", (unsigned)slaveID);
+
+  String err;
+  int code = cloudHttp("PATCH", path, payload, &err, false);
+  if (httpCode) *httpCode = code;
+  if (code == 200 || code == 204) {
+    Serial.printf("Cloud: PATCH /history/slave%u succeeded\n", (unsigned)slaveID);
+    return true;
+  }
+  Serial.printf("Cloud: PATCH /history/slave%u failed (HTTP %d) %s\n", (unsigned)slaveID, code, err.c_str());
   return false;
 }
 
@@ -1831,6 +1849,19 @@ void cloudTask(void *) {
     }
 
     cloudCommandStep();
+
+    // history: never dropped here, the result goes back to loop()
+    HistUpload u;
+    if (historyQueue != NULL && xQueueReceive(historyQueue, &u, 0) == pdTRUE) {
+      HistAck ack = {u.slaveID, u.lastBucket, false, false};
+      if (wifiFlag == WifiState::CONNECTED && u.body != nullptr) {
+        int code = 0;
+        ack.ok = cloudPatchHistory(u.slaveID, u.body, &code);
+        ack.counts = (code >= 400 && code < 500);
+      }
+      free(u.body);
+      if (historyAckQueue != NULL) xQueueSend(historyAckQueue, &ack, 0);
+    }
   }
 }
 
@@ -2972,11 +3003,10 @@ void histUploadTick() {
   if (xQueueReceive(historyAckQueue, &ack, 0) == pdTRUE) {
     inFlight = false;
     HistSlave &h = histSlaves[flightSlot];
-    bool drop = false;
 
     if (ack.ok) {
       failCount[flightSlot] = 0;
-      drop = true;
+      if (h.slaveID == ack.slaveID) histPop(h, ack.lastBucket);
       Serial.printf("History: slave%u uploaded up to %lu, %u left\n", ack.slaveID,
                     (unsigned long)ack.lastBucket, (unsigned)h.count);
     } else {
@@ -2985,13 +3015,12 @@ void histUploadTick() {
         Serial.printf("History: slave%u rejected %u times. Dropping up to %lu.\n", ack.slaveID,
                       (unsigned)HIST_UPLOAD_MAX_FAIL, (unsigned long)ack.lastBucket);
         failCount[flightSlot] = 0;
-        drop = true;
+        if (h.slaveID == ack.slaveID) histPop(h, ack.lastBucket);
       } else {
         Serial.printf("History: slave%u upload failed (%u/%u). Retry later.\n", ack.slaveID,
                       (unsigned)failCount[flightSlot], (unsigned)HIST_UPLOAD_MAX_FAIL);
       }
     }
-    if (drop && h.slaveID == ack.slaveID) histPop(h, ack.lastBucket);
   }
 
   // 2. start the next upload
