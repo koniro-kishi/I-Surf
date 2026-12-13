@@ -14,6 +14,13 @@ struct SensorData {
 } data;
 
 enum Mode : uint8_t { MODE_AUTO, MODE_MANUAL };
+enum class CfgState : uint8_t { OK, FRESH, CORRUPT };
+CfgState cfgState = CfgState::OK;   // CORRUPT = NVS damaged; RAM holds defaults (not saved)
+#define SYNC_INT_MS 20000UL
+bool     syncDone = false;     // true: the master has the same thresholds as this slave
+uint32_t lastSyncMs = 0;
+
+struct ThrBlob { float lo, hi; };   // stored under ONE NVS key: a single write is atomic
 Mode     mode = MODE_AUTO;
 
 uint8_t  dhtFail = 0;
@@ -77,6 +84,74 @@ void handleCommand(const MistingCmd &c) {
   }
 }
 
+void rejectCfg(const MistingCfg &c, const char *why) {
+  Serial.printf("[CFG] #%u ditolak: %s\n", c.id, why);
+  commSendCfgStat(c.id, CMD_ST_FAILED);
+}
+
+// Runs in loop() only. Takes effect on the next controlPump() decision; lastOffAt, hold, and
+// manual mode are untouched (a manual run or hold keeps its own rules; AUTO uses the new values later).
+void handleConfig(const MistingCfg &c) {
+  JsonDocument d;
+  if (deserializeJson(d, c.buf)) { rejectCfg(c, "JSON rusak"); return; }
+  if (!d["humMin"].is<int>() || !d["humMax"].is<int>()) { rejectCfg(c, "humMin/humMax bukan bilangan bulat"); return; }
+
+  float lo = (float)d["humMin"].as<int>();
+  float hi = (float)d["humMax"].as<int>();
+  if (!thresholdValid(lo, hi)) { rejectCfg(c, "di luar aturan (0-100, selisih minimal 5)"); return; }
+
+  if (cfgState == CfgState::OK && lo == humMin && hi == humMax) {
+    Serial.printf("[CFG] #%u identik dengan yang aktif, tidak ditulis\n", c.id);
+  } else {
+    if (!saveThresholds(lo, hi)) { rejectCfg(c, "gagal menulis NVS"); return; }   // the old value stays valid
+    humMin = lo;
+    humMax = hi;
+    cfgState = CfgState::OK;
+    Serial.printf("[CFG] #%u diterapkan: min=%.1f max=%.1f\n", c.id, humMin, humMax);
+  }
+  syncDone = true;
+  commSendCfgStat(c.id, CMD_ST_DONE);
+}
+
+void maintainSync() {
+  if (commTakeRegistered()) {                       // every (re)registration starts a new report cycle
+    syncDone = false;
+    lastSyncMs = millis() - SYNC_INT_MS + 2000;
+  }
+
+  uint8_t v;
+  if (commGetSyncVerdict(v)) {
+    if (v == SYNC_V_ACCEPTED) {
+      syncDone = true;
+      Serial.println("[SYNC] database sesuai dengan slave");
+    } else if (v == SYNC_V_NO_DATA && cfgState == CfgState::CORRUPT) {
+      // nothing to recover from: adopt the defaults AND save them, then report again
+      if (saveThresholds(DEFAULT_HUM_MIN, DEFAULT_HUM_MAX)) {
+        humMin = DEFAULT_HUM_MIN;
+        humMax = DEFAULT_HUM_MAX;
+        cfgState = CfgState::FRESH;
+        syncDone = false;
+        lastSyncMs = millis() - SYNC_INT_MS;        // report right away
+        Serial.println("[SYNC] database kosong: default disimpan");
+      } else {
+        Serial.println("[SYNC] gagal menyimpan default, akan bertanya lagi");
+      }
+    }
+  }
+
+  if (!commMasterFound() || syncDone) return;
+  if (millis() - lastSyncMs < SYNC_INT_MS) return;
+  lastSyncMs = millis();
+
+  char cfg[CONFIG_BUFFER_SIZE] = "";
+  uint8_t st = SYNC_ST_CORRUPT;                     // damaged: no configuration to report
+  if (cfgState != CfgState::CORRUPT) {
+    st = (cfgState == CfgState::FRESH) ? SYNC_ST_FRESH : SYNC_ST_OK;
+    snprintf(cfg, sizeof(cfg), "{\"humMin\":%d,\"humMax\":%d}", (int)lroundf(humMin), (int)lroundf(humMax));
+  }
+  commSendSync(st, cfg);
+}
+
 // ---------- Relay ----------
 void relaySet(bool on) {
   if (relayOn && !on) lastOffAt = millis();     // catat awal jeda
@@ -122,20 +197,50 @@ bool thresholdValid(float lo, float hi) {
   return lo >= 0 && hi <= 100 && (hi - lo) >= HUM_MIN_GAP;
 }
 
-void loadConfig() {
-  prefs.begin("misting", false);
-  float lo = prefs.getFloat("hmin", DEFAULT_HUM_MIN);
-  float hi = prefs.getFloat("hmax", DEFAULT_HUM_MAX);
-  if (!thresholdValid(lo, hi)) { lo = DEFAULT_HUM_MIN; hi = DEFAULT_HUM_MAX; }
-  humMin = lo; humMax = hi;
+bool saveThresholds(float lo, float hi) {
+  ThrBlob b = {lo, hi};
+  return prefs.putBytes("thr", &b, sizeof(b)) == sizeof(b);
 }
 
-bool setThresholds(float lo, float hi) {
-  if (!thresholdValid(lo, hi)) return false;
-  humMin = lo; humMax = hi;
-  prefs.putFloat("hmin", lo);
-  prefs.putFloat("hmax", hi);
-  return true;
+void loadConfig() {
+  prefs.begin("misting", false);
+
+  size_t n = prefs.getBytesLength("thr");
+  if (n != 0) {
+    ThrBlob b;
+    if (n == sizeof(b) && prefs.getBytes("thr", &b, sizeof(b)) == sizeof(b) && thresholdValid(b.lo, b.hi)) {
+      humMin = b.lo; humMax = b.hi;
+      cfgState = CfgState::OK;
+      return;
+    }
+    cfgState = CfgState::CORRUPT;
+    Serial.println("[CFG] threshold di NVS rusak: default di RAM, TIDAK disimpan");
+    return;   // humMin/humMax keep their default initialisers
+  }
+
+  // no "thr" key: migrate the old hmin/hmax keys, or this is a fresh slave
+  if (prefs.isKey("hmin") || prefs.isKey("hmax")) {
+    float lo = prefs.getFloat("hmin", DEFAULT_HUM_MIN);
+    float hi = prefs.getFloat("hmax", DEFAULT_HUM_MAX);
+    if (thresholdValid(lo, hi) && saveThresholds(lo, hi)) {
+      prefs.remove("hmin");
+      prefs.remove("hmax");
+      humMin = lo; humMax = hi;
+      cfgState = CfgState::OK;
+      Serial.printf("[CFG] migrasi hmin/hmax -> thr: min=%.1f max=%.1f\n", lo, hi);
+    } else {
+      cfgState = CfgState::CORRUPT;
+      Serial.println("[CFG] hmin/hmax lama tidak valid: default di RAM, TIDAK disimpan");
+    }
+    return;
+  }
+
+  if (saveThresholds(DEFAULT_HUM_MIN, DEFAULT_HUM_MAX)) {
+    cfgState = CfgState::FRESH;
+    Serial.println("[CFG] slave baru: default ditulis");
+  } else {
+    Serial.println("[CFG] gagal menulis default");
+  }
 }
 
 // ---------- Kontrol pompa ----------
@@ -217,6 +322,9 @@ void loop() {
   // handleSerial();
   MistingCmd cmd;
   while (commGetCommand(cmd)) handleCommand(cmd);
+  MistingCfg cfg;
+  while (commGetConfig(cfg)) handleConfig(cfg);
+  maintainSync();
   controlPump();
 
   MistingReport rep;

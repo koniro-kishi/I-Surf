@@ -53,7 +53,8 @@
 
 // Command path (RTDB -> master)
 #define CMD_TASK_TICK_MS        100       // ms; cloudTask wake-up when no upload is pending
-#define CMD_POLL_INTERVAL       2000      // ms; poll "waiting" commands of every saved slave
+#define CMD_POLL_INTERVAL       5000      // ms; poll "waiting" commands  AND config edits of every saved slave
+#define CLOUD_SLOW_MS           2000      // ms; log a cloud request slower than this
 #define CMD_STALE_MS            300000    // 5 min; older waiting command -> failed(stale), same as dashboard
 #define CMD_BOOT_GRACE_MS       60000     // wait for slaves to re-register after master boot
 #define CMD_TABLE_MAX           8         // in-flight or not-yet-synced commands
@@ -68,6 +69,13 @@
 #define CMD_ACK_TIMEOUT_MS      1500      // ms; resend gap when no ack
 #define CMD_SEND_MAX            3         // total sends (1 + 2 retries), then failed(slave_no_ack)
 #define CMD_REPLY_QUEUE_DEPTH   10
+
+// Config edit path (RTDB -> master)
+#define CFG_TABLE_MAX           8         // one entry per slave
+#define CFG_PAYLOAD_MAX         160       // serialized configuration fields (8 schedules ~ 140 B)
+#define CFG_MAX_SCHEDULES       8
+#define CFG_HUM_MIN_GAP         5
+
 
 // Communication between slave
 #define MIST_TEMP_MAX_AGE   3            // cycles; relayed misting temperature stays valid this long
@@ -104,6 +112,27 @@ static_assert(HIST_BUCKET_MIN >= 1 && HIST_BUCKET_MIN <= 10,
 #define MSG_MASTER_COMMAND      4
 #define MSG_SLAVE_COMMAND_ACK   5
 #define MSG_SLAVE_COMMAND_STAT  6
+#define MSG_MASTER_CONFIG       7
+#define MSG_SLAVE_CONFIG_ACK    8
+#define MSG_SLAVE_CONFIG_STAT   9
+#define CONFIG_BUFFER_SIZE      200
+#define MSG_SLAVE_CONFIG_SYNC   10
+#define MSG_MASTER_SYNC_REPLY   11
+
+// slave_config_sync.state
+#define SYNC_ST_OK        0
+#define SYNC_ST_FRESH     1
+#define SYNC_ST_CORRUPT   2
+// master_sync_reply.verdict
+#define SYNC_V_ACCEPTED   0
+#define SYNC_V_NO_DATA    1
+
+// syncTable stage
+#define SYNC_FREE         0
+#define SYNC_PENDING      1     // received, waiting for the cloud task
+#define SYNC_REPLY        2     // decided, reply goes out from loop()
+#define SYNC_TABLE_MAX    8
+#define SYNC_QUEUE_DEPTH  4
 
 #define COMMAND_BUFFER_SIZE     64
 
@@ -138,10 +167,13 @@ static const char *const CMD_STATUS_STR[] = {"waiting", "transferring", "sent", 
 #define CMD_RS_SLAVE_NO_ACK         6
 #define CMD_RS_SLAVE_REJECTED       7
 #define CMD_RS_SLAVE_INTERRUPTED    8
+#define CMD_RS_SUPERSEDED           9
+#define CMD_RS_INVALID_PAYLOAD      10
 
 static const char *const CMD_REASON_STR[] = {"", "stale", "master_restart", "slave_not_registered",
                                              "unsupported_type", "slave_timeout",
-                                             "slave_no_ack", "slave_rejected", "slave_interrupted"};
+                                             "slave_no_ack", "slave_rejected", "slave_interrupted",
+                                             "superseded", "invalid_payload"};
 
 #define READING_PACKET_MAX  250   // batas payload ESP-NOW
 #define READING_HEADER_SIZE 24    // srcAddr(6)+msgType(1)+slaveID(1)+slaveType(16)
@@ -225,6 +257,54 @@ typedef struct __attribute__((packed)) {
 } slave_command_stat;
 static_assert(sizeof(slave_command_stat) == 10 + COMMAND_BUFFER_SIZE, "slave_command_stat size mismatch");
 
+// 7. Master sends a configuration snapshot to a slave
+typedef struct __attribute__((packed)) {
+  uint8_t srcAddr[6];
+  uint8_t msgType;
+  uint8_t dstAddr[6];
+  uint8_t slaveID;
+  uint8_t cfgID;
+  char configBuffer[CONFIG_BUFFER_SIZE];   // serialized JSON, null-terminated
+} master_config;
+static_assert(sizeof(master_config) == 15 + CONFIG_BUFFER_SIZE, "master_config size mismatch");
+
+// 8. Slave confirms it received a configuration
+typedef struct __attribute__((packed)) {
+  uint8_t srcAddr[6];
+  uint8_t msgType;
+  uint8_t cfgID;
+} slave_config_ack;
+static_assert(sizeof(slave_config_ack) == 8, "slave_config_ack size mismatch");
+
+// 9. Slave reports the outcome
+typedef struct __attribute__((packed)) {
+  uint8_t srcAddr[6];
+  uint8_t msgType;
+  uint8_t cfgID;
+  uint8_t cfgStatus;                       // CMD_ST_DONE or CMD_ST_FAILED (rejected)
+} slave_config_stat;
+static_assert(sizeof(slave_config_stat) == 9, "slave_config_stat size mismatch");
+
+// 10. Slave reports its configuration state after registering (repeated until the master answers)
+typedef struct __attribute__((packed)) {
+  uint8_t srcAddr[6];
+  uint8_t msgType;
+  uint8_t slaveID;
+  uint8_t state;                           // SYNC_ST_*
+  char configBuffer[CONFIG_BUFFER_SIZE];   // configuration JSON; empty when CORRUPT
+} slave_config_sync;
+static_assert(sizeof(slave_config_sync) == 9 + CONFIG_BUFFER_SIZE, "slave_config_sync size mismatch");
+
+// 11. Master answers a sync report (a recovery is a normal master_config push instead)
+typedef struct __attribute__((packed)) {
+  uint8_t srcAddr[6];
+  uint8_t msgType;
+  uint8_t dstAddr[6];
+  uint8_t slaveID;
+  uint8_t verdict;                         // SYNC_V_*
+} master_sync_reply;
+static_assert(sizeof(master_sync_reply) == 15, "master_sync_reply size mismatch");
+
 #define READING_QUEUE_DEPTH 20
 
 // reading queue
@@ -293,6 +373,38 @@ typedef struct {
   uint8_t       tries;             // times the command was sent to the slave
   unsigned long lastSendMs;
 } CmdEntry;
+
+typedef struct {
+  bool          used;
+  bool          recovery;          // true: pushed by a sync (no RTDB edit behind it)
+  char          key[CMD_KEY_LEN];  // RTDB push-key of the edit ("" for recovery)
+  uint8_t       slaveNum;
+  uint8_t       cfgID;
+  uint8_t       status;
+  uint8_t       synced;
+  uint8_t       reason;
+  uint8_t       tries;
+  unsigned long changedMs;
+  unsigned long lastTryMs;
+  unsigned long lastSendMs;
+  char          cfg[CFG_PAYLOAD_MAX];
+} CfgEntry;
+
+// sync report as received (copied out of the ESP-NOW callback)
+struct RxSync {
+  uint8_t srcAddr[6];
+  uint8_t state;
+  char    cfg[CONFIG_BUFFER_SIZE];
+};
+
+// one sync per slave being handled
+typedef struct {
+  uint8_t stage;                 // SYNC_FREE / SYNC_PENDING / SYNC_REPLY
+  uint8_t slaveNum;
+  uint8_t state;
+  uint8_t verdict;
+  char    cfg[CONFIG_BUFFER_SIZE];
+} SyncEntry;
 
 /* =====================================================
    SLAVE INFORMATION
@@ -395,6 +507,9 @@ static unsigned long cloudLastFail = 0;
 static unsigned long cloudRetryDelay = 0;  // 0 = currently not waiting
 
 static CmdEntry cmdTable[CMD_TABLE_MAX];
+static CfgEntry cfgTable[CFG_TABLE_MAX];
+static SyncEntry syncTable[SYNC_TABLE_MAX];
+QueueHandle_t syncQueue = NULL;
 static SemaphoreHandle_t cmdMutex = NULL;   // table is shared: cloudTask <-> loop (stage 3)
 static uint8_t cmdNextID = 0;
 
@@ -646,6 +761,22 @@ void enqueueCmdReply(const uint8_t *srcAddr, const uint8_t *data, int len) {
   memcpy(item.data, data, len);
   if (xQueueSend(cmdReplyQueue, &item, 0) != pdTRUE) {
     Serial.println("Command reply queue full. Packet dropped.");
+  }
+}
+
+void enqueueSync(const uint8_t *srcAddr, const uint8_t *data, int len) {
+  if (len != (int)sizeof(slave_config_sync)) {
+    Serial.println("Invalid slave_config_sync size.");
+    return;
+  }
+  const slave_config_sync *p = (const slave_config_sync *)data;
+  RxSync item = {};
+  memcpy(item.srcAddr, srcAddr, 6);
+  item.state = p->state;
+  memcpy(item.cfg, p->configBuffer, CONFIG_BUFFER_SIZE);
+  item.cfg[CONFIG_BUFFER_SIZE - 1] = '\0';
+  if (xQueueSend(syncQueue, &item, 0) != pdTRUE) {
+    Serial.println("Sync queue full. Packet dropped.");
   }
 }
 
@@ -1368,7 +1499,13 @@ void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *incomingData, in
 
     case MSG_SLAVE_COMMAND_ACK:
     case MSG_SLAVE_COMMAND_STAT:
+    case MSG_SLAVE_CONFIG_ACK:      
+    case MSG_SLAVE_CONFIG_STAT:     
       enqueueCmdReply(info->src_addr, incomingData, len);
+      break;
+
+    case MSG_SLAVE_CONFIG_SYNC:
+      enqueueSync(info->src_addr, incomingData, len);
       break;
 
     default:
@@ -1510,7 +1647,7 @@ int cloudHttp(const char *method, const String &pathQuery, const char *body, Str
   http.end();
 
   unsigned long dt = millis() - t0;
-  if (dt > CMD_POLL_INTERVAL) Serial.printf("Cloud: slow request %s %s: %lu ms (HTTP %d)\n", method, pathQuery.c_str(), dt, code);
+  if (dt > CLOUD_SLOW_MS) Serial.printf("Cloud: slow request %s %s: %lu ms (HTTP %d)\n", method, pathQuery.c_str(), dt, code);
 
   if (code < 0) dbClient.stop();   // broken connection -> reopened on the next request
   if (code == 401) {
@@ -1643,6 +1780,28 @@ static void onCmdReply(const RxCmdReply &r) {
                     reason ? " / " : "", CMD_REASON_STR[reason]);
     }
   }
+  else if (r.data[6] == MSG_SLAVE_CONFIG_ACK) {
+    if (r.len != sizeof(slave_config_ack)) { Serial.println("Invalid slave_config_ack size."); return; }
+    slave_config_ack a;
+    memcpy(&a, r.data, sizeof(a));
+    if (reportConfigStatus((uint8_t)slaveNum, a.cfgID, CMD_ST_SENT, CMD_RS_NONE)) {
+      Serial.printf("Config #%u acked by slave%d\n", a.cfgID, slaveNum);
+    }
+  }
+  else if (r.data[6] == MSG_SLAVE_CONFIG_STAT) {
+    if (r.len != sizeof(slave_config_stat)) { Serial.println("Invalid slave_config_stat size."); return; }
+    slave_config_stat s;
+    memcpy(&s, r.data, sizeof(s));
+    uint8_t status, reason = CMD_RS_NONE;
+    if (s.cfgStatus == CMD_ST_DONE) status = CMD_ST_DONE;
+    else if (s.cfgStatus == CMD_ST_FAILED) { status = CMD_ST_FAILED; reason = CMD_RS_SLAVE_REJECTED; }
+    else { Serial.printf("Unknown cfgStatus %u from slave%d\n", s.cfgStatus, slaveNum); return; }
+    // a stat without a preceding ack (lost ack) also works: it implies the ack
+    if (reportConfigStatus((uint8_t)slaveNum, s.cfgID, status, reason)) {
+      Serial.printf("Config #%u from slave%d: %s%s%s\n", s.cfgID, slaveNum, CMD_STATUS_STR[status],
+                    reason ? " / " : "", CMD_REASON_STR[reason]);
+    }
+  }
 }
 
 void processCmdReplyQueue() {
@@ -1658,7 +1817,7 @@ void cloudTask(void *) {
 
   for (;;) {
     // status updates first: small and time-critical (the dashboard shows them)
-    if (wifiFlag == WifiState::CONNECTED) cmdFlushStatus();
+    if (wifiFlag == WifiState::CONNECTED)  { cmdFlushStatus(); cfgFlushStatus(); }
 
     // then wait briefly for an aggregate to upload
     char *payload = nullptr;
@@ -1728,10 +1887,10 @@ static bool registeredSlaveType(uint8_t num, String &type) {
   return false;
 }
 
-// PATCH /commands/slaveN/<key>: cmdStatus (+ failReason when failed)
-static bool cloudPatchStatus(uint8_t slaveNum, const char *key, uint8_t status, uint8_t reason) {
-  char path[96];
-  snprintf(path, sizeof(path), "/commands/slave%u/%s.json?print=silent", slaveNum, key);
+// PATCH /<root>/slaveN/<key>: cmdStatus (+ failReason when failed). root = "commands" | "configEdits"
+static bool cloudPatchStatus(const char *root, uint8_t slaveNum, const char *key, uint8_t status, uint8_t reason) {
+  char path[112];
+  snprintf(path, sizeof(path), "/%s/slave%u/%s.json?print=silent", root, slaveNum, key);
 
   char body[96];
   if (status == CMD_ST_FAILED && reason != CMD_RS_NONE) {
@@ -1744,7 +1903,7 @@ static bool cloudPatchStatus(uint8_t slaveNum, const char *key, uint8_t status, 
   String err;
   int code = cloudHttp("PATCH", path, body, &err);
   if (code == 200 || code == 204) return true;
-  Serial.printf("Cloud: command %s status update failed (HTTP %d) %s\n", key, code, err.c_str());
+  Serial.printf("Cloud: %s %s status update failed (HTTP %d) %s\n", root, key, code, err.c_str());
   return false;
 }
 
@@ -1863,15 +2022,15 @@ static void cloudPollWaiting() {
   }
 }
 
-// Once per boot: commands left transferring/sent in RTDB have no owner anymore.
+// Once per boot: edits/commands left transferring/sent in RTDB have no owner anymore.
 // Returns true when finished (so waiting commands may be fetched); false -> try again later.
-static bool cloudCleanupOrphans() {
+static bool cloudCleanupOrphansOf(const char *root) {
   String resp;
-  if (cloudHttp("GET", "/commands.json?shallow=true", nullptr, &resp) != 200) return false;
+  if (cloudHttp("GET", String("/") + root + ".json?shallow=true", nullptr, &resp) != 200) return false;
 
   JsonDocument slavesDoc;
   if (deserializeJson(slavesDoc, resp)) return false;
-  if (!slavesDoc.is<JsonObject>()) return true;   // no commands at all
+  if (!slavesDoc.is<JsonObject>()) return true;   // nothing there at all
 
   static const char *const orphanStates[] = {"transferring", "sent"};
   for (JsonPair sp : slavesDoc.as<JsonObject>()) {
@@ -1881,7 +2040,7 @@ static bool cloudCleanupOrphans() {
     if (slaveNum == 0) continue;
 
     for (const char *st : orphanStates) {
-      String path = String("/commands/") + slaveKey +
+      String path = String("/") + root + "/" + slaveKey +
                     ".json?orderBy=%22cmdStatus%22&equalTo=%22" + st + "%22";
       String r;
       if (cloudHttp("GET", path, nullptr, &r) != 200) return false;
@@ -1889,13 +2048,17 @@ static bool cloudCleanupOrphans() {
       JsonDocument d;
       if (deserializeJson(d, r) || !d.is<JsonObject>()) continue;
       for (JsonPair cp : d.as<JsonObject>()) {
-        if (!cloudPatchStatus(slaveNum, cp.key().c_str(), CMD_ST_FAILED, CMD_RS_MASTER_RESTART)) return false;
-        Serial.printf("Orphan command %s (slave%u, was %s) -> failed / master_restart\n",
-                      cp.key().c_str(), slaveNum, st);
+        if (!cloudPatchStatus(root, slaveNum, cp.key().c_str(), CMD_ST_FAILED, CMD_RS_MASTER_RESTART)) return false;
+        Serial.printf("Orphan %s %s (slave%u, was %s) -> failed / master_restart\n",
+                      root, cp.key().c_str(), slaveNum, st);
       }
     }
   }
   return true;
+}
+
+static bool cloudCleanupOrphans() {
+  return cloudCleanupOrphansOf("commands") && cloudCleanupOrphansOf("configEdits");
 }
 
 // Push status differences to RTDB; free finished entries; drop updates that never got through.
@@ -1924,7 +2087,7 @@ static void cmdFlushStatus() {
     if (!need) continue;
 
     attempts++;
-    if (!cloudPatchStatus(snap.slaveNum, snap.key, snap.status, snap.reason)) continue;
+    if (!cloudPatchStatus("commands", snap.slaveNum, snap.key, snap.status, snap.reason)) continue;
 
     xSemaphoreTake(cmdMutex, portMAX_DELAY);
     CmdEntry &c = cmdTable[i];
@@ -1965,6 +2128,581 @@ static void cmdDummyTick() {
 }
 #endif
 
+
+// =====================================================
+// CONFIG EDITS (RTDB -> master). Runs in cloudTask like the command path.
+// One entry per slave; only the NEWEST waiting edit is accepted, older ones are superseded.
+// Failures that need no tracking (superseded, stale, invalid, not registered) are patched
+// straight away; if that patch fails the edit stays "waiting" and the next poll retries.
+// =====================================================
+
+// mutex must be held
+static void cfgApply(CfgEntry &e, uint8_t status, uint8_t reason) {
+  e.status = status;
+  e.reason = reason;
+  e.changedMs = millis();
+  e.lastTryMs = millis() - CMD_STATUS_RETRY_MS;   // due immediately
+}
+
+// "HH:MM" -> minutes ("24:00" only as an end time). false if invalid.
+static bool cfgParseHM(const char *s, bool isEnd, uint16_t &out) {
+  if (s == nullptr || strlen(s) != 5 || s[2] != ':') return false;
+  if (!isdigit((unsigned char)s[0]) || !isdigit((unsigned char)s[1]) ||
+      !isdigit((unsigned char)s[3]) || !isdigit((unsigned char)s[4])) return false;
+  int h = (s[0] - '0') * 10 + (s[1] - '0');
+  int m = (s[3] - '0') * 10 + (s[4] - '0');
+  if (m > 59) return false;
+  if (h == 24) {
+    if (!isEnd || m != 0) return false;
+    out = 1440;
+    return true;
+  }
+  if (h > 23) return false;
+  out = (uint16_t)(h * 60 + m);
+  return true;
+}
+
+// Validate the irrigation payload and serialize it into cfg. No "schedules" = empty list (valid).
+static bool cfgBuildIrrigation(JsonObject c, char *cfg, size_t cap) {
+  JsonVariant sch = c["schedules"];
+  uint16_t st[CFG_MAX_SCHEDULES], en[CFG_MAX_SCHEDULES];
+  size_t n = 0;
+
+  if (!sch.isNull()) {
+    if (!sch.is<JsonObject>()) return false;
+    for (JsonPair kv : sch.as<JsonObject>()) {
+      if (n >= CFG_MAX_SCHEDULES) return false;
+      if (!kv.value().is<const char *>()) return false;
+      uint16_t a, b;
+      if (!cfgParseHM(kv.key().c_str(), false, a) ||
+          !cfgParseHM(kv.value().as<const char *>(), true, b) || b <= a) return false;
+      for (size_t i = 0; i < n; i++) {
+        if (a < en[i] && st[i] < b) return false;   // overlap (touching is allowed, like the slave)
+      }
+      st[n] = a;
+      en[n] = b;
+      n++;
+    }
+  }
+
+  JsonDocument out;
+  out.to<JsonObject>();
+  if (n > 0) out["schedules"] = sch;
+  if (measureJson(out) >= cap) return false;
+  serializeJson(out, cfg, cap);
+  return true;
+}
+
+static bool cfgBuildMisting(JsonObject c, char *cfg, size_t cap) {
+  if (!c["humMin"].is<int>() || !c["humMax"].is<int>()) return false;
+  int lo = c["humMin"];
+  int hi = c["humMax"];
+  if (lo < 0 || hi > 100 || hi - lo < CFG_HUM_MIN_GAP) return false;
+  snprintf(cfg, cap, "{\"humMin\":%d,\"humMax\":%d}", lo, hi);
+  return true;
+}
+
+static uint8_t cfgNextID = 0;
+
+// mutex must be held. 0 = none free (cannot happen: at most CFG_TABLE_MAX entries).
+static uint8_t cfgAllocID() {
+  for (int n = 0; n < 255; n++) {
+    cfgNextID = (cfgNextID % 255) + 1;   // 1..255
+    bool inUse = false;
+    for (const auto &e : cfgTable) {
+      if (e.used && e.cfgID == cfgNextID) { inUse = true; break; }
+    }
+    if (!inUse) return cfgNextID;
+  }
+  return 0;
+}
+
+static void cfgIntake(uint8_t slaveNum, const char *key, JsonObject c, bool newest) {
+  if (strlen(key) >= CMD_KEY_LEN) return;
+
+  // 1. an older waiting edit is replaced by the newest one
+  if (!newest) {
+    Serial.printf("Config edit %s (slave%u): failed / superseded\n", key, slaveNum);
+    cloudPatchStatus("configEdits", slaveNum, key, CMD_ST_FAILED, CMD_RS_SUPERSEDED);
+    return;
+  }
+
+  // 2. one entry per slave: a newer edit waits until the current one is finished
+  xSemaphoreTake(cmdMutex, portMAX_DELAY);
+  bool slaveBusy = false;
+  for (const auto &e : cfgTable) {
+    if (e.used && e.slaveNum == slaveNum) { slaveBusy = true; break; }
+  }
+  xSemaphoreGive(cmdMutex);
+  if (slaveBusy) return;
+
+  // 3. decide (before taking the mutex again)
+  String slaveType;
+  bool registered = registeredSlaveType(slaveNum, slaveType);
+  int64_t createdAt = c["createdAt"].as<int64_t>();   // ms epoch (server)
+  int64_t nowMs = (int64_t)time(nullptr) * 1000;
+
+  char cfg[CFG_PAYLOAD_MAX] = "";
+  uint8_t reason = CMD_RS_NONE;
+  if (createdAt <= 0 || nowMs - createdAt > CMD_STALE_MS) {
+    reason = CMD_RS_STALE;
+  } else if (!registered) {
+    if (millis() < CMD_BOOT_GRACE_MS) return;   // slave may still re-register; stay waiting
+    reason = CMD_RS_SLAVE_NOT_REGISTERED;
+  } else if (slaveType.equalsIgnoreCase("irrigation")) {
+    if (!cfgBuildIrrigation(c, cfg, sizeof(cfg))) reason = CMD_RS_INVALID_PAYLOAD;
+  } else if (slaveType.equalsIgnoreCase("misting")) {
+    if (!cfgBuildMisting(c, cfg, sizeof(cfg))) reason = CMD_RS_INVALID_PAYLOAD;
+  } else {
+    reason = CMD_RS_INVALID_PAYLOAD;
+  }
+
+  if (reason != CMD_RS_NONE) {
+    Serial.printf("Config edit %s (slave%u): failed / %s\n", key, slaveNum, CMD_REASON_STR[reason]);
+    cloudPatchStatus("configEdits", slaveNum, key, CMD_ST_FAILED, reason);
+    return;
+  }
+
+  // 4. accept
+  xSemaphoreTake(cmdMutex, portMAX_DELAY);
+  CfgEntry *slot = nullptr;
+  for (auto &e : cfgTable) {
+    if (!e.used) { slot = &e; break; }
+  }
+  if (slot == nullptr) {
+    Serial.printf("Config table full. %s stays waiting.\n", key);
+  } else {
+    *slot = CfgEntry{};
+    slot->used = true;
+    slot->cfgID = cfgAllocID();
+    strncpy(slot->key, key, CMD_KEY_LEN - 1);
+    slot->slaveNum = slaveNum;
+    slot->synced = CMD_ST_WAITING;   // what RTDB holds right now
+    strncpy(slot->cfg, cfg, sizeof(slot->cfg) - 1);
+    cfgApply(*slot, CMD_ST_TRANSFERRING, CMD_RS_NONE);
+    Serial.printf("Config edit %s (slave%u, #%u): transferring, %s\n", key, slaveNum, slot->cfgID, slot->cfg);
+  }
+  xSemaphoreGive(cmdMutex);
+}
+
+// done = status AND slaves/slaveN/configuration in ONE atomic multi-path update.
+static bool cloudPatchConfigDone(const CfgEntry &e) {
+  char confPath[48], statPath[112];
+  snprintf(confPath, sizeof(confPath), "slaves/slave%u/configuration", e.slaveNum);
+  snprintf(statPath, sizeof(statPath), "configEdits/slave%u/%s/cmdStatus", e.slaveNum, e.key);
+
+  JsonDocument fields;
+  deserializeJson(fields, e.cfg);
+
+  JsonDocument d;
+  JsonObject conf = d[String(confPath)].to<JsonObject>();   // replaces the whole node
+  if (fields.is<JsonObject>()) {
+    for (JsonPair kv : fields.as<JsonObject>()) conf[kv.key()] = kv.value();
+  }
+  conf["updatedAt"][".sv"] = "timestamp";                   // always present, even if schedules is empty
+  d[String(statPath)] = "done";
+
+  char body[CFG_PAYLOAD_MAX + 256];
+  if (measureJson(d) >= sizeof(body)) {
+    Serial.println("Config: done body too large.");
+    return false;
+  }
+  serializeJson(d, body, sizeof(body));
+
+  String err;
+  int code = cloudHttp("PATCH", "/.json?print=silent", body, &err);
+  if (code == 200 || code == 204) return true;
+  Serial.printf("Cloud: config %s done update failed (HTTP %d) %s\n", e.key, code, err.c_str());
+  return false;
+}
+
+// Push status differences to RTDB; free finished entries; drop updates that never got through.
+static void cfgFlushStatus() {
+  int attempts = 0;
+  for (int i = 0; i < CFG_TABLE_MAX && attempts < CMD_FLUSH_PER_STEP; i++) {
+    CfgEntry snap = {};
+    bool need = false;
+
+    xSemaphoreTake(cmdMutex, portMAX_DELAY);
+    CfgEntry &e = cfgTable[i];
+    if (e.used) {
+      unsigned long now = millis();
+      if (e.recovery) {
+        // nothing to tell RTDB: the database already holds this configuration
+        e.synced = e.status;
+        if (e.status >= CMD_ST_DONE) {
+          Serial.printf("Recovery push #%u slave%u: %s\n", e.cfgID, e.slaveNum, CMD_STATUS_STR[e.status]);
+          e.used = false;
+        }
+      } else if (e.status == e.synced) {
+        if (e.status >= CMD_ST_DONE) e.used = false;
+      } else if (now - e.changedMs > CMD_STATUS_MAX_AGE_MS) {
+        Serial.printf("Config edit %s: status update dropped (timeout).\n", e.key);
+        e.used = false;
+      } else if (now - e.lastTryMs >= CMD_STATUS_RETRY_MS) {
+        e.lastTryMs = now;
+        snap = e;
+        need = true;
+      }
+    }
+    xSemaphoreGive(cmdMutex);
+    if (!need) continue;
+
+    attempts++;
+    bool ok = (snap.status == CMD_ST_DONE)
+                  ? cloudPatchConfigDone(snap)
+                  : cloudPatchStatus("configEdits", snap.slaveNum, snap.key, snap.status, snap.reason);
+    if (!ok) continue;
+
+    xSemaphoreTake(cmdMutex, portMAX_DELAY);
+    CfgEntry &c = cfgTable[i];
+    if (c.used && strcmp(c.key, snap.key) == 0) {
+      c.synced = snap.status;
+      if (c.status == c.synced && c.status >= CMD_ST_DONE) c.used = false;
+    }
+    xSemaphoreGive(cmdMutex);
+    Serial.printf("Config edit %s -> %s\n", snap.key, CMD_STATUS_STR[snap.status]);
+  }
+}
+
+// Calls this (from loop()) for sent / done / failed. A status only moves forward.
+bool reportConfigStatus(uint8_t slaveNum, uint8_t cfgID, uint8_t status, uint8_t reason) {
+  if (cmdMutex == NULL) return false;
+  bool ok = false;
+  xSemaphoreTake(cmdMutex, portMAX_DELAY);
+  for (auto &e : cfgTable) {
+    if (!e.used || e.cfgID != cfgID || e.slaveNum != slaveNum) continue;
+    if (e.status < CMD_ST_DONE && status > e.status) {
+      cfgApply(e, status, reason);
+      ok = true;
+    }
+    break;
+  }
+  xSemaphoreGive(cmdMutex);
+  return ok;
+}
+
+static void sendConfigToSlave(const CfgEntry &c) {
+  const uint8_t *mac = nullptr;
+  for (const auto &s : slaves) {
+    if (s.slaveID == c.slaveNum) { mac = s.mac; break; }
+  }
+  if (mac == nullptr) {
+    reportConfigStatus(c.slaveNum, c.cfgID, CMD_ST_FAILED, CMD_RS_SLAVE_NOT_REGISTERED);
+    return;
+  }
+
+  master_config m = {};
+  WiFi.macAddress(m.srcAddr);
+  m.msgType = MSG_MASTER_CONFIG;
+  memcpy(m.dstAddr, mac, 6);
+  m.slaveID = c.slaveNum;
+  m.cfgID = c.cfgID;
+  strncpy(m.configBuffer, c.cfg, sizeof(m.configBuffer) - 1);
+
+  esp_err_t r = esp_now_send(mac, (uint8_t *)&m, sizeof(m));
+  Serial.printf("Config #%u -> slave%u, try %u: %s\n", c.cfgID, c.slaveNum, c.tries, esp_err_to_name(r));
+}
+
+// Send (or resend) configs that were not acked yet; give up after CMD_SEND_MAX sends. Runs in loop().
+void cfgForwardStep() {
+  for (int i = 0; i < CFG_TABLE_MAX; i++) {
+    CfgEntry snap = {};
+    bool send = false;
+    bool gaveUp = false;
+
+    xSemaphoreTake(cmdMutex, portMAX_DELAY);
+    CfgEntry &e = cfgTable[i];
+    if (e.used && e.status == CMD_ST_TRANSFERRING) {
+      unsigned long now = millis();
+      if (e.tries == 0 || now - e.lastSendMs >= CMD_ACK_TIMEOUT_MS) {
+        if (e.tries >= CMD_SEND_MAX) {
+          cfgApply(e, CMD_ST_FAILED, CMD_RS_SLAVE_NO_ACK);
+          snap = e;
+          gaveUp = true;
+        } else {
+          e.tries++;
+          e.lastSendMs = now;
+          snap = e;
+          send = true;
+        }
+      }
+    }
+    xSemaphoreGive(cmdMutex);
+
+    if (gaveUp) Serial.printf("Config #%u: no ack from slave%u -> failed / slave_no_ack\n", snap.cfgID, snap.slaveNum);
+    if (send) sendConfigToSlave(snap);
+  }
+}
+
+// An edit that never gets a report must not block its slave forever.
+static void cfgExpireInflight() {
+  xSemaphoreTake(cmdMutex, portMAX_DELAY);
+  unsigned long now = millis();
+  for (auto &e : cfgTable) {
+    if (e.used && e.status < CMD_ST_DONE && e.status == e.synced &&
+        now - e.changedMs > CMD_INFLIGHT_MAX_MS) {
+      Serial.printf("Config edit %s: no report from slave. -> failed / slave_timeout\n", e.key);
+      cfgApply(e, CMD_ST_FAILED, CMD_RS_SLAVE_TIMEOUT);
+    }
+  }
+  xSemaphoreGive(cmdMutex);
+}
+
+// One GET per saved slave: newest waiting edits (max 5), oldest first.
+static void cloudPollConfig() {
+  size_t n = savedSlaves.size();
+  for (size_t i = 0; i < n; i++) {
+    if (wifiFlag != WifiState::CONNECTED) return;
+    uint8_t slaveNum = savedSlaves[i].slaveID;
+
+    char path[128];
+    snprintf(path, sizeof(path),
+             "/configEdits/slave%u.json?orderBy=%%22cmdStatus%%22&equalTo=%%22waiting%%22&limitToLast=5",
+             slaveNum);
+
+    String resp;
+    int code = cloudHttp("GET", path, nullptr, &resp);
+    if (code != 200) {
+      Serial.printf("Cloud: config poll slave%u failed (HTTP %d)\n", slaveNum, code);
+      continue;
+    }
+
+    JsonDocument doc;
+    if (deserializeJson(doc, resp) || !doc.is<JsonObject>()) continue;   // "null" = nothing waiting
+
+    const char *keys[5];
+    size_t k = 0;
+    for (JsonPair kv : doc.as<JsonObject>()) {
+      if (k < 5) keys[k++] = kv.key().c_str();
+    }
+    qsort(keys, k, sizeof(keys[0]), cmpKey);
+    for (size_t j = 0; j < k; j++) {
+      cfgIntake(slaveNum, keys[j], doc[keys[j]].as<JsonObject>(), j == k - 1);
+    }
+    cfgFlushStatus();
+  }
+}
+
+static bool cfgBuildFor(bool irrigation, JsonObject c, char *cfg, size_t cap) {
+  return irrigation ? cfgBuildIrrigation(c, cfg, cap) : cfgBuildMisting(c, cfg, cap);
+}
+
+// Replace slaves/slaveN/configuration (fields + server updatedAt). Used when the slave is the source of truth.
+static bool cloudWriteConfig(uint8_t slaveNum, const char *cfgJson) {
+  char confPath[48];
+  snprintf(confPath, sizeof(confPath), "slaves/slave%u/configuration", slaveNum);
+
+  JsonDocument fields;
+  deserializeJson(fields, cfgJson);
+
+  JsonDocument d;
+  JsonObject conf = d[String(confPath)].to<JsonObject>();   // replaces the whole node
+  if (fields.is<JsonObject>()) {
+    for (JsonPair kv : fields.as<JsonObject>()) conf[kv.key()] = kv.value();
+  }
+  conf["updatedAt"][".sv"] = "timestamp";
+
+  char body[CFG_PAYLOAD_MAX + 128];
+  if (measureJson(d) >= sizeof(body)) return false;
+  serializeJson(d, body, sizeof(body));
+
+  String err;
+  int code = cloudHttp("PATCH", "/.json?print=silent", body, &err);
+  if (code == 200 || code == 204) return true;
+  Serial.printf("Cloud: config write slave%u failed (HTTP %d) %s\n", slaveNum, code, err.c_str());
+  return false;
+}
+
+// Database is the source of truth: push its configuration to the slave like a normal edit, minus the RTDB status.
+static bool cfgStartRecovery(uint8_t slaveNum, const char *cfg) {
+  bool started = false;
+  xSemaphoreTake(cmdMutex, portMAX_DELAY);
+  CfgEntry *slot = nullptr;
+  for (auto &e : cfgTable) {
+    if (!e.used) { slot = &e; break; }
+  }
+  if (slot != nullptr) {
+    *slot = CfgEntry{};
+    slot->used = true;
+    slot->recovery = true;
+    slot->slaveNum = slaveNum;
+    slot->cfgID = cfgAllocID();
+    strncpy(slot->cfg, cfg, sizeof(slot->cfg) - 1);
+    slot->synced = CMD_ST_TRANSFERRING;
+    cfgApply(*slot, CMD_ST_TRANSFERRING, CMD_RS_NONE);
+    started = true;
+  }
+  xSemaphoreGive(cmdMutex);
+  return started;
+}
+
+static void syncRelease(int i) {
+  xSemaphoreTake(cmdMutex, portMAX_DELAY);
+  syncTable[i].stage = SYNC_FREE;
+  xSemaphoreGive(cmdMutex);
+}
+
+static void syncReply(int i, uint8_t verdict) {
+  xSemaphoreTake(cmdMutex, portMAX_DELAY);
+  syncTable[i].verdict = verdict;
+  syncTable[i].stage = SYNC_REPLY;
+  xSemaphoreGive(cmdMutex);
+}
+
+// Decide every pending sync. Anything that cannot be decided now is dropped: the slave asks again in 20 s.
+static void cfgSyncStep() {
+  for (int i = 0; i < SYNC_TABLE_MAX; i++) {
+    SyncEntry s;
+    bool have = false;
+    xSemaphoreTake(cmdMutex, portMAX_DELAY);
+    if (syncTable[i].stage == SYNC_PENDING) { s = syncTable[i]; have = true; }
+    xSemaphoreGive(cmdMutex);
+    if (!have) continue;
+
+    if (wifiFlag != WifiState::CONNECTED || !cloudCfg.valid) { syncRelease(i); continue; }
+
+    // an edit or recovery for this slave is in flight: its result will reach the database itself
+    bool busy = false;
+    xSemaphoreTake(cmdMutex, portMAX_DELAY);
+    for (const auto &e : cfgTable) {
+      if (e.used && e.slaveNum == s.slaveNum) { busy = true; break; }
+    }
+    xSemaphoreGive(cmdMutex);
+    if (busy) {
+      Serial.printf("Sync slave%u: config in flight, skipped\n", s.slaveNum);
+      syncRelease(i);
+      continue;
+    }
+
+    String type;
+    if (!registeredSlaveType(s.slaveNum, type)) { syncRelease(i); continue; }
+    bool irrigation = type.equalsIgnoreCase("irrigation");
+    if (!irrigation && !type.equalsIgnoreCase("misting")) { syncRelease(i); continue; }
+
+    // the slave's own configuration (OK / FRESH), validated like an edit
+    char slaveCfg[CFG_PAYLOAD_MAX] = "";
+    if (s.state != SYNC_ST_CORRUPT) {
+      JsonDocument sd;
+      if (deserializeJson(sd, s.cfg) || !sd.is<JsonObject>() ||
+          !cfgBuildFor(irrigation, sd.as<JsonObject>(), slaveCfg, sizeof(slaveCfg))) {
+        Serial.printf("Sync slave%u: invalid configuration report, ignored\n", s.slaveNum);
+        syncRelease(i);
+        continue;
+      }
+    }
+
+    // the database's configuration
+    char path[80];
+    snprintf(path, sizeof(path), "/slaves/slave%u/configuration.json?print=pretty", s.slaveNum);
+    String resp;
+    int code = cloudHttp("GET", path, nullptr, &resp);
+    if (code != 200) {
+      Serial.printf("Sync slave%u: cannot read configuration (HTTP %d)\n", s.slaveNum, code);
+      syncRelease(i);
+      continue;
+    }
+    char dbCfg[CFG_PAYLOAD_MAX] = "";
+    bool dbValid = false;
+    {
+      JsonDocument dd;
+      if (!deserializeJson(dd, resp) && dd.is<JsonObject>())
+        dbValid = cfgBuildFor(irrigation, dd.as<JsonObject>(), dbCfg, sizeof(dbCfg));
+    }
+    bool same = dbValid && s.state != SYNC_ST_CORRUPT && strcmp(dbCfg, slaveCfg) == 0;
+
+    if (s.state == SYNC_ST_OK) {
+      // healthy slave is the truth
+      if (same) {
+        Serial.printf("Sync slave%u: database already matches\n", s.slaveNum);
+        syncReply(i, SYNC_V_ACCEPTED);
+      } else if (cloudWriteConfig(s.slaveNum, slaveCfg)) {
+        Serial.printf("Sync slave%u: database updated from the slave: %s\n", s.slaveNum, slaveCfg);
+        syncReply(i, SYNC_V_ACCEPTED);
+      } else {
+        syncRelease(i);
+      }
+    } else if (dbValid && !same) {
+      // FRESH or CORRUPT: the database is the truth
+      if (cfgStartRecovery(s.slaveNum, dbCfg))
+        Serial.printf("Sync slave%u: recovering from the database: %s\n", s.slaveNum, dbCfg);
+      syncRelease(i);                    // no reply: the pushed configuration is the answer
+    } else if (s.state == SYNC_ST_FRESH) {
+      // fresh slave, database empty/invalid or identical: the slave's defaults go to the database
+      if (same || cloudWriteConfig(s.slaveNum, slaveCfg)) {
+        Serial.printf("Sync slave%u: fresh slave registered in the database\n", s.slaveNum);
+        syncReply(i, SYNC_V_ACCEPTED);
+      } else {
+        syncRelease(i);
+      }
+    } else {
+      // CORRUPT and nothing valid to recover from
+      Serial.printf("Sync slave%u: nothing to recover from, NO_DATA\n", s.slaveNum);
+      syncReply(i, SYNC_V_NO_DATA);
+    }
+  }
+}
+
+// Runs in loop(): intake from the ESP-NOW queue
+void processSyncQueue() {
+  RxSync item;
+  while (xQueueReceive(syncQueue, &item, 0) == pdTRUE) {
+    int id = findSlaveID(item.srcAddr);
+    if (id < 0) { Serial.println("Sync from unregistered MAC. Dropped."); continue; }
+    if (item.state > SYNC_ST_CORRUPT) continue;
+
+    xSemaphoreTake(cmdMutex, portMAX_DELAY);
+    SyncEntry *slot = nullptr;
+    bool dup = false;
+    for (auto &s : syncTable) {
+      if (s.stage != SYNC_FREE && s.slaveNum == id) { dup = true; break; }   // retry while handling
+      if (s.stage == SYNC_FREE && slot == nullptr) slot = &s;
+    }
+    if (!dup && slot != nullptr) {
+      *slot = SyncEntry{};
+      slot->stage = SYNC_PENDING;
+      slot->slaveNum = (uint8_t)id;
+      slot->state = item.state;
+      memcpy(slot->cfg, item.cfg, sizeof(slot->cfg));
+      Serial.printf("Config sync from slave%d: state %u\n", id, item.state);
+    }
+    xSemaphoreGive(cmdMutex);
+  }
+}
+
+// Runs in loop(): ESP-NOW sends stay out of the cloud task. A lost reply is repaired by the slave's retry.
+void syncReplyStep() {
+  for (auto &s : syncTable) {
+    uint8_t slaveNum = 0, verdict = 0;
+    bool due = false;
+    xSemaphoreTake(cmdMutex, portMAX_DELAY);
+    if (s.stage == SYNC_REPLY) {
+      slaveNum = s.slaveNum;
+      verdict = s.verdict;
+      s.stage = SYNC_FREE;
+      due = true;
+    }
+    xSemaphoreGive(cmdMutex);
+    if (!due) continue;
+
+    const uint8_t *mac = nullptr;
+    for (const auto &sl : slaves) {
+      if (sl.slaveID == slaveNum) { mac = sl.mac; break; }
+    }
+    if (mac == nullptr) continue;
+
+    master_sync_reply r = {};
+    WiFi.macAddress(r.srcAddr);
+    r.msgType = MSG_MASTER_SYNC_REPLY;
+    memcpy(r.dstAddr, mac, 6);
+    r.slaveID = slaveNum;
+    r.verdict = verdict;
+    esp_err_t res = esp_now_send(mac, (uint8_t *)&r, sizeof(r));
+    Serial.printf("Sync reply slave%u verdict %u: %s\n", slaveNum, verdict, esp_err_to_name(res));
+  }
+}
+
+
 // One step of the command path; called every cloudTask iteration.
 static void cloudCommandStep() {
   if (wifiFlag != WifiState::CONNECTED) return;
@@ -1974,10 +2712,12 @@ static void cloudCommandStep() {
   static bool stackLogged = false;
 
   cmdExpireInflight();
+  cfgExpireInflight();
 #ifdef DUMMY_COMMAND_FLOW
   cmdDummyTick();
 #endif
   cmdFlushStatus();
+  cfgFlushStatus();
 
   // Age checks need a valid clock. Without it nothing is fetched (commands stay waiting).
   if (!isTimeValid()) return;
@@ -1991,6 +2731,8 @@ static void cloudCommandStep() {
   }
 
   cloudPollWaiting();
+  cloudPollConfig();
+  cfgSyncStep();
 
   if (!stackLogged) {
     stackLogged = true;
@@ -2473,6 +3215,12 @@ void setup() {
     while (true) delay(1000);
   }
 
+  syncQueue = xQueueCreate(SYNC_QUEUE_DEPTH, sizeof(RxSync));
+  if (syncQueue == NULL) {
+    Serial.println("Failed to create sync queue.");
+    while (true) delay(1000);
+  }
+
   // Registering callbacks
   result = esp_now_register_recv_cb(onDataRecv);
 
@@ -2525,6 +3273,7 @@ void setup() {
 void loop() {
   processReadingQueue();
   processCmdReplyQueue();
+  processSyncQueue();
 
   histMaintain();
   histUploadTick();
@@ -2619,6 +3368,8 @@ void loop() {
   }
 
   cmdForwardStep();
+  cfgForwardStep();
+  syncReplyStep();
   handleWifiRetry();
 
   delay(10);

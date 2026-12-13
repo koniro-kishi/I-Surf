@@ -3,7 +3,7 @@
 
 // --- Pin (ESP32 DevKit) ---
 // UV wajib di ADC1 (GPIO 32-39). ADC2 tidak bisa dipakai saat WiFi/ESP-NOW aktif.
-const uint8_t PIN_DHT   = 4;
+const uint8_t PIN_DHT   = 25;
 const uint8_t PIN_UV    = 34;
 const uint8_t PIN_RELAY = 26;
 

@@ -25,7 +25,7 @@
 #define SEARCH_INT 1000      // ms; dwell time per channel while searching master
 #define REQ_INT 15000        // ms; 3x master POLL_INTERVAL (5000)
 #define NEW_INT 2000         // ms; interval of reading all sensors (newSlaveState)
-// #define SENSOR_DEBUG   // enable raw/state sensor lines on each NEW_INT (for calibration)
+#define SENSOR_DEBUG   // enable raw/state sensor lines on each NEW_INT (for calibration)
 // #define LOG_DEBUG      // enable raw ESP-NOW packets, JSON payloads, and each search channel
 
 // pins
@@ -102,6 +102,30 @@ static_assert(sizeof(NVS_SCHEDULE_NAMESPACE) - 1 <= 15, "NVS namespace max 15 ch
 #define STAT_REPEAT          3           // stat is sent blindly this many times
 #define STAT_GAP_MS          500
 #define STAT_JOBS            4
+
+// Config push (master -> slave)
+#define MSG_MASTER_CONFIG       7
+#define MSG_SLAVE_CONFIG_ACK    8
+#define MSG_SLAVE_CONFIG_STAT   9
+#define CONFIG_BUFFER_SIZE      200
+#define CFG_QUEUE_DEPTH         2
+
+// Schedule storage marker (NVS). 'cnt' is written LAST; a mismatch means the list is damaged.
+#define NVS_META_NAMESPACE      "sched_meta"
+#define SCHED_CNT_WRITING       0xFFFFFFFFUL
+#define MAX_SCHEDULES           8
+#define MSG_SLAVE_CONFIG_SYNC   10
+#define MSG_MASTER_SYNC_REPLY   11
+
+// slave_config_sync.state
+#define SYNC_ST_OK        0
+#define SYNC_ST_FRESH     1
+#define SYNC_ST_CORRUPT   2
+// master_sync_reply.verdict
+#define SYNC_V_ACCEPTED   0
+#define SYNC_V_NO_DATA    1
+
+#define SYNC_INT_MS             20000UL   // report again if the master has not answered
 
 // Logger: one line "<time> [TAG   ] message". Prototypes allow use anywhere in the sketch.
 void slog(const char *tag, const char *fmt, ...)  __attribute__((format(printf, 2, 3)));
@@ -189,6 +213,54 @@ typedef struct __attribute__((packed)) {
 } slave_command_stat;
 static_assert(sizeof(slave_command_stat) == 10 + COMMAND_BUFFER_SIZE, "slave_command_stat size mismatch");
 
+// 7. Master sends a configuration snapshot to a slave
+typedef struct __attribute__((packed)) {
+  uint8_t srcAddr[6];
+  uint8_t msgType;
+  uint8_t dstAddr[6];
+  uint8_t slaveID;
+  uint8_t cfgID;
+  char configBuffer[CONFIG_BUFFER_SIZE];   // serialized JSON, null-terminated
+} master_config;
+static_assert(sizeof(master_config) == 15 + CONFIG_BUFFER_SIZE, "master_config size mismatch");
+
+// 8. Slave confirms it received a configuration
+typedef struct __attribute__((packed)) {
+  uint8_t srcAddr[6];
+  uint8_t msgType;
+  uint8_t cfgID;
+} slave_config_ack;
+static_assert(sizeof(slave_config_ack) == 8, "slave_config_ack size mismatch");
+
+// 9. Slave reports the outcome
+typedef struct __attribute__((packed)) {
+  uint8_t srcAddr[6];
+  uint8_t msgType;
+  uint8_t cfgID;
+  uint8_t cfgStatus;                       // CMD_ST_DONE or CMD_ST_FAILED (rejected)
+} slave_config_stat;
+static_assert(sizeof(slave_config_stat) == 9, "slave_config_stat size mismatch");
+
+// 10. Slave reports its configuration state after registering (repeated until the master answers)
+typedef struct __attribute__((packed)) {
+  uint8_t srcAddr[6];
+  uint8_t msgType;
+  uint8_t slaveID;
+  uint8_t state;                           // SYNC_ST_*
+  char configBuffer[CONFIG_BUFFER_SIZE];   // configuration JSON; empty when CORRUPT
+} slave_config_sync;
+static_assert(sizeof(slave_config_sync) == 9 + CONFIG_BUFFER_SIZE, "slave_config_sync size mismatch");
+
+// 11. Master answers a sync report (a recovery is a normal master_config push instead)
+typedef struct __attribute__((packed)) {
+  uint8_t srcAddr[6];
+  uint8_t msgType;
+  uint8_t dstAddr[6];
+  uint8_t slaveID;
+  uint8_t verdict;                         // SYNC_V_*
+} master_sync_reply;
+static_assert(sizeof(master_sync_reply) == 15, "master_sync_reply size mismatch");
+
 // command accepted by the receive callback, executed in loop()
 struct PendingCmd {
   uint8_t cmdID;
@@ -196,16 +268,24 @@ struct PendingCmd {
   char    buffer[COMMAND_BUFFER_SIZE];
 };
 
+// configuration accepted by the receive callback, applied in loop()
+struct PendingCfg {
+  uint8_t cfgID;
+  char    buffer[CONFIG_BUFFER_SIZE];
+};
+
 // outcome report that is still being (re)sent to the master
 struct StatJob {
   bool          used;
-  uint8_t       cmdID, cmdType, status;
+  bool          isConfig;      // true = slave_config_stat, false = slave_command_stat
+  uint8_t       cmdID, cmdType, status;   // cmdID doubles as cfgID when isConfig
   char          reason[16];
   uint8_t       left;
   unsigned long nextMs;
 };
 
 enum class Reservoir : uint8_t { WATER, FERT };
+enum class SchedState : uint8_t { OK, FRESH, CORRUPT };
 
 typedef struct {
   float waterLevel;        // 0-1
@@ -254,6 +334,11 @@ volatile unsigned long lastRequestTime = 0;
 
 // Commands
 QueueHandle_t cmdQueue = NULL;
+QueueHandle_t cfgQueue = NULL;
+SchedState    schedState = SchedState::OK;   // CORRUPT = stored list damaged; RAM holds defaults or the last good list
+volatile uint8_t syncVerdictPending = 0xFF;   // 0xFF = none; set by the callback, consumed in loop()
+bool          syncDone = false;               // true: the master has the same configuration as this slave
+unsigned long lastSyncMs = 0;
 StatJob statJobs[STAT_JOBS];
 bool          isExecutingInstant = false;   // pump on because of a timed_instant command
 uint8_t       instantCmdID = 0;
@@ -627,28 +712,6 @@ void formatSecondOfDay(uint32_t sec, char *buf, size_t len) {
            (unsigned long)(sec / 3600), (unsigned long)((sec / 60) % 60), (unsigned long)(sec % 60));
 }
 
-// Seed the default schedules to NVS (key "HH:MM" of the start time, value = stop in sec-in-day)
-bool seedDefaultSchedules() {
-  Preferences prefs;
-  if (!prefs.begin(NVS_SCHEDULE_NAMESPACE, false)) return false;
-
-  bool ok = true;
-  for (const auto &d : defaultSchedules) {
-    if (d.start % 60 != 0 || d.stop <= d.start || d.stop > SECONDS_PER_DAY) {
-      slogw("SCHED", "invalid default schedule %lu-%lu, skipped",
-            (unsigned long)d.start, (unsigned long)d.stop);
-      ok = false;
-      continue;
-    }
-    char key[6];   // "HH:MM"
-    snprintf(key, sizeof(key), "%02lu:%02lu",
-             (unsigned long)(d.start / 3600), (unsigned long)((d.start / 60) % 60));
-    if (prefs.putUInt(key, d.stop) == 0) ok = false;
-  }
-  prefs.end();
-  return ok;
-}
-
 // Read all NVS entry to 'out' (unsorted). Invalid entry is skipped and logged.
 // Return: number of raw entry in NVS (including the invalid(s) one); 0 = empty namespace.
 size_t readScheduleEntries(std::vector<schedule> &out) {
@@ -716,18 +779,87 @@ void printSchedules() {
   }
 }
 
-// called once in setup(): seed default if NVS is empty, then export to 'schedules'
+bool metaRead(bool &seeded, uint32_t &cnt) {
+  Preferences p;
+  if (!p.begin(NVS_META_NAMESPACE, false)) return false;
+  seeded = p.getUChar("seeded", 0) == 1;
+  cnt = p.getUInt("cnt", SCHED_CNT_WRITING);
+  p.end();
+  return true;
+}
+
+bool metaWrite(uint32_t cnt) {
+  Preferences p;
+  if (!p.begin(NVS_META_NAMESPACE, false)) return false;
+  bool ok = p.putUChar("seeded", 1) != 0 && p.putUInt("cnt", cnt) != 0;
+  p.end();
+  return ok;
+}
+
+// Write a whole list. Order: marker=WRITING, rewrite entries, marker=count (last).
+// A power cut in between leaves marker != count -> detected as damaged at the next boot.
+bool persistSchedules(const std::vector<schedule> &list) {
+  if (!metaWrite(SCHED_CNT_WRITING)) return false;
+
+  Preferences prefs;
+  if (!prefs.begin(NVS_SCHEDULE_NAMESPACE, false)) return false;
+  prefs.clear();
+
+  bool ok = true;
+  for (const auto &s : list) {
+    if (s.start % 60 != 0 || s.stop <= s.start || s.stop > SECONDS_PER_DAY) { ok = false; continue; }
+    char key[6];   // "HH:MM"
+    snprintf(key, sizeof(key), "%02lu:%02lu",
+             (unsigned long)(s.start / 3600), (unsigned long)((s.start / 60) % 60));
+    if (prefs.putUInt(key, s.stop) == 0) ok = false;
+  }
+  prefs.end();
+
+  if (!ok) return false;                       // marker stays WRITING
+  return metaWrite((uint32_t)list.size());
+}
+
+// called once in setup()
 void initSchedules() {
   std::vector<schedule> raw;
-  size_t entries = readScheduleEntries(raw);
+  size_t entries = readScheduleEntries(raw);   // 'entries' = raw NVS entries, raw.size() = valid ones
 
-  if (entries == 0) {
-    slog("SCHED", "NVS empty, writing defaults");
-    if (!seedDefaultSchedules()) slogw("SCHED", "failed to write defaults");
-    readScheduleEntries(raw);
+  bool seeded = false;
+  uint32_t cnt = SCHED_CNT_WRITING;
+  bool metaOk = metaRead(seeded, cnt);
+
+  if (metaOk && !seeded) {
+    // no marker yet: either a brand new slave (empty NVS) or one flashed before the marker existed
+    std::vector<schedule> list;
+    if (entries == 0) {
+      slog("SCHED", "fresh slave, writing defaults");
+      list.assign(defaultSchedules, defaultSchedules + sizeof(defaultSchedules) / sizeof(defaultSchedules[0]));
+      schedState = SchedState::FRESH;
+    } else {
+      slog("SCHED", "existing schedules without marker, adopting them");
+      list = raw;
+      schedState = SchedState::OK;
+    }
+    buildSchedules(list);
+    if (!persistSchedules(schedules)) slogw("SCHED", "failed to write schedules/marker");
+    printSchedules();
+    return;
   }
 
-  buildSchedules(raw);
+  if (metaOk && cnt != SCHED_CNT_WRITING && entries == cnt && raw.size() == cnt) {
+    schedState = SchedState::OK;               // an empty list (cnt = 0) is a valid, deliberate state
+    buildSchedules(raw);
+    printSchedules();
+    return;
+  }
+
+  // damaged: run the defaults from RAM only. NOT written: writing them would make the damaged
+  // list look healthy and the user's configuration could never be recovered (stage 3c).
+  schedState = SchedState::CORRUPT;
+  slogw("SCHED", "stored schedules damaged (marker %lu, entries %u, valid %u): defaults in RAM, not saved",
+        (unsigned long)cnt, (unsigned)entries, (unsigned)raw.size());
+  std::vector<schedule> d(defaultSchedules, defaultSchedules + sizeof(defaultSchedules) / sizeof(defaultSchedules[0]));
+  buildSchedules(d);
   printSchedules();
 }
 
@@ -801,20 +933,45 @@ void sendStat(uint8_t cmdID, uint8_t cmdType, uint8_t status, const char *reason
   slogw("CMD", "stat queue full, #%u report dropped", cmdID);
 }
 
+// Config outcome; repeats are sent by maintainStat()
+void sendCfgStat(uint8_t cfgID, uint8_t status) {
+  for (auto &j : statJobs) {
+    if (j.used) continue;
+    j = {};
+    j.used = true;
+    j.isConfig = true;
+    j.cmdID = cfgID;
+    j.status = status;
+    j.left = STAT_REPEAT;
+    j.nextMs = millis();
+    return;
+  }
+  slogw("CFG", "stat queue full, #%u report dropped", cfgID);
+}
+
 // Called in each loop() iteration
 void maintainStat() {
   unsigned long now = millis();
   for (auto &j : statJobs) {
     if (!j.used || (long)(now - j.nextMs) < 0) continue;
 
-    slave_command_stat s = {};
-    WiFi.macAddress(s.srcAddr);
-    s.msgType = MSG_SLAVE_COMMAND_STAT;
-    s.cmdID = j.cmdID;
-    s.cmdType = j.cmdType;
-    if (j.reason[0]) snprintf(s.commandBuffer, sizeof(s.commandBuffer), "{\"reason\":\"%s\"}", j.reason);
-    s.cmdStatus = j.status;
-    sendToMaster((uint8_t *)&s, sizeof(s));
+    if (j.isConfig) {
+      slave_config_stat s = {};
+      WiFi.macAddress(s.srcAddr);
+      s.msgType = MSG_SLAVE_CONFIG_STAT;
+      s.cfgID = j.cmdID;
+      s.cfgStatus = j.status;
+      sendToMaster((uint8_t *)&s, sizeof(s));
+    } else {
+      slave_command_stat s = {};
+      WiFi.macAddress(s.srcAddr);
+      s.msgType = MSG_SLAVE_COMMAND_STAT;
+      s.cmdID = j.cmdID;
+      s.cmdType = j.cmdType;
+      if (j.reason[0]) snprintf(s.commandBuffer, sizeof(s.commandBuffer), "{\"reason\":\"%s\"}", j.reason);
+      s.cmdStatus = j.status;
+      sendToMaster((uint8_t *)&s, sizeof(s));
+    }
 
     if (--j.left == 0) j.used = false;
     else j.nextMs = now + STAT_GAP_MS;
@@ -968,12 +1125,204 @@ void maintainSchedule() {
   }
 }
 
+// "24:00" is only valid as a stop time
+bool parseStopKey(const char *s, uint32_t &stopSec) {
+  if (strcmp(s, "24:00") == 0) { stopSec = SECONDS_PER_DAY; return true; }
+  return parseScheduleKey(s, stopSec);
+}
+
+// {"HH:MM":"HH:MM"|"24:00"} -> 'out' (sorted). No key = empty list. false if anything is invalid.
+bool parseScheduleConfig(JsonVariant sch, std::vector<schedule> &out) {
+  out.clear();
+  if (sch.isNull()) return true;
+  if (!sch.is<JsonObject>()) return false;
+
+  for (JsonPair kv : sch.as<JsonObject>()) {
+    if (out.size() >= MAX_SCHEDULES) return false;
+    if (!kv.value().is<const char *>()) return false;
+    uint32_t start, stop;
+    if (!parseScheduleKey(kv.key().c_str(), start)) return false;
+    if (!parseStopKey(kv.value().as<const char *>(), stop)) return false;
+    if (stop <= start) return false;
+    out.push_back({start, stop});
+  }
+
+  std::sort(out.begin(), out.end(),
+            [](const schedule &a, const schedule &b) { return a.start < b.start; });
+  for (size_t i = 1; i < out.size(); i++) {
+    if (out[i].start < out[i - 1].stop) return false;   // overlap (touching is allowed)
+  }
+  return true;
+}
+
+bool sameSchedules(const std::vector<schedule> &a, const std::vector<schedule> &b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); i++) {
+    if (a[i].start != b[i].start || a[i].stop != b[i].stop) return false;
+  }
+  return true;
+}
+
+// After the list changed. Unlike resyncSchedules() this keeps today's reservoir, does not stop the pump
+// unless nothing covers "now", and does not re-arm a schedule that already ran or was taken over.
+void reindexSchedules() {
+  int64_t t = getLocalEpoch();
+  if (t < 0 || lastDayNumber < 0) return;   // not initialised yet: the first resync will use the new list
+  uint32_t nowSec = (uint32_t)(t % (int64_t)SECONDS_PER_DAY);
+
+  const schedule *covering = nullptr;
+  for (const auto &s : schedules) {
+    if (s.start <= nowSec && nowSec < s.stop) { covering = &s; break; }
+  }
+
+  // 1. a schedule-driven run follows the new list
+  if (isExecutingSchedule) {
+    if (covering == nullptr) {
+      stopPump("schedule removed");
+    } else if (covering->start != curSchedule_time.start || covering->stop != curSchedule_time.stop) {
+      curSchedule_time = *covering;
+      pumpStartMs = millis();
+      pumpRunMs = (unsigned long)(covering->stop - nowSec) * 1000UL;
+      slog("PUMP", "running schedule changed, now ends in %lu s", pumpRunMs / 1000UL);
+    }
+  }
+
+  // 2. next schedule
+  nextSchedule_i = 0;
+  nextIsTomorrow = false;
+  nextSchedule_time = {0, 0};
+  getNextSchedule(nowSec);                  // returns early (leaving {0,0}) when the list is empty
+
+  // 3. current schedule, only when no schedule run is active
+  if (!isExecutingSchedule) {
+    if (covering == nullptr) {
+      curSchedule_time = {0, 0};
+      curScheduleDone = true;
+    } else if (covering->start != curSchedule_time.start || covering->stop != curSchedule_time.stop) {
+      curSchedule_time = *covering;
+      curScheduleDone = false;              // a schedule that covers this moment runs for its remaining time
+    }
+    // identical: keep curScheduleDone (already executed, held, or taken over by an instant run)
+  }
+}
+
+void rejectCfg(const PendingCfg &c, const char *why) {
+  slogw("CFG", "#%u rejected: %s", c.cfgID, why);
+  sendCfgStat(c.cfgID, CMD_ST_FAILED);
+}
+
+// Runs in loop() only (never in the WiFi callback).
+void applyConfig(const PendingCfg &c) {
+  JsonDocument d;
+  if (deserializeJson(d, c.buffer)) { rejectCfg(c, "bad JSON"); return; }
+
+  std::vector<schedule> next;
+  if (!parseScheduleConfig(d["schedules"], next)) { rejectCfg(c, "invalid schedules"); return; }
+
+  if (sameSchedules(next, schedules) && schedState == SchedState::OK) {
+    slog("CFG", "#%u identical to the active list, nothing written", c.cfgID);
+  } else {
+    if (!persistSchedules(next)) {
+      schedState = SchedState::CORRUPT;     // NVS marker stays WRITING; RAM list is unchanged
+      rejectCfg(c, "NVS write failed");
+      return;
+    }
+    schedules = next;
+    schedState = SchedState::OK;
+    reindexSchedules();
+    slog("CFG", "#%u applied", c.cfgID);
+    printSchedules();
+  }
+  syncDone = true;      // any applied configuration (edit or recovery) makes the pending report moot
+  sendCfgStat(c.cfgID, CMD_ST_DONE);
+}
+
+void processConfigs() {
+  PendingCfg c;
+  while (xQueueReceive(cfgQueue, &c, 0) == pdTRUE) applyConfig(c);
+}
+
+// sec-in-day -> "HH:MM" (86400 -> "24:00")
+void formatHM(uint32_t sec, char *buf, size_t len) {
+  snprintf(buf, len, "%02lu:%02lu", (unsigned long)(sec / 3600), (unsigned long)((sec / 60) % 60));
+}
+
+// {"schedules":{"HH:MM":"HH:MM"}}, or {} for an empty list. Returns 0 if it does not fit.
+size_t serializeScheduleConfig(char *buf, size_t cap) {
+  JsonDocument d;
+  JsonObject root = d.to<JsonObject>();
+  if (!schedules.empty()) {
+    JsonObject o = root["schedules"].to<JsonObject>();
+    for (const auto &s : schedules) {
+      char a[6], b[6];
+      formatHM(s.start, a, sizeof(a));
+      formatHM(s.stop, b, sizeof(b));
+      o[String(a)] = String(b);
+    }
+  }
+  if (measureJson(d) >= cap) return 0;
+  return serializeJson(d, buf, cap);
+}
+
+void sendConfigSync() {
+  slave_config_sync p = {};
+  WiFi.macAddress(p.srcAddr);
+  p.msgType = MSG_SLAVE_CONFIG_SYNC;
+  p.slaveID = slaveID;
+
+  if (schedState == SchedState::CORRUPT) {
+    p.state = SYNC_ST_CORRUPT;                       // no configuration: it cannot be trusted
+  } else {
+    p.state = (schedState == SchedState::FRESH) ? SYNC_ST_FRESH : SYNC_ST_OK;
+    if (serializeScheduleConfig(p.configBuffer, sizeof(p.configBuffer)) == 0) {
+      slogw("SYNC", "configuration does not fit the report, not sent");
+      return;
+    }
+  }
+  bool ok = sendToMaster((uint8_t *)&p, sizeof(p));
+  slog("SYNC", "report (state %u) -> master: %s %s", p.state, ok ? "sent" : "FAILED", p.configBuffer);
+}
+
+// Called in each loop() iteration
+void maintainSync() {
+  uint8_t v = syncVerdictPending;
+  if (v != 0xFF) {
+    syncVerdictPending = 0xFF;
+    if (v == SYNC_V_ACCEPTED) {
+      syncDone = true;
+      slog("SYNC", "database matches this slave");
+    } else if (v == SYNC_V_NO_DATA && schedState == SchedState::CORRUPT) {
+      // nothing to recover from: adopt the defaults AND save them, then report again
+      std::vector<schedule> old = schedules;
+      std::vector<schedule> d(defaultSchedules,
+                              defaultSchedules + sizeof(defaultSchedules) / sizeof(defaultSchedules[0]));
+      buildSchedules(d);
+      if (persistSchedules(schedules)) {
+        schedState = SchedState::FRESH;
+        reindexSchedules();
+        syncDone = false;
+        lastSyncMs = millis() - SYNC_INT_MS;          // report right away
+        slog("SYNC", "nothing in the database: defaults saved");
+        printSchedules();
+      } else {
+        schedules = old;
+        slogw("SYNC", "failed to save the defaults, will ask again");
+      }
+    }
+  }
+
+  if (!master_found || syncDone) return;
+  if (millis() - lastSyncMs < SYNC_INT_MS) return;
+  lastSyncMs = millis();
+  sendConfigSync();
+}
+
 void printStatus() {
   char mac[18] = "none";
   if (master_found) macToStr(master_mac, mac);
 
   char nxt[24] = "-";
-  if (lastDayNumber >= 0) {
+  if (lastDayNumber >= 0 && !schedules.empty()) {
     uint32_t s = nextSchedule_time.start;
     snprintf(nxt, sizeof(nxt), "%02lu:%02lu%s", (unsigned long)(s / 3600),
              (unsigned long)((s / 60) % 60), nextIsTomorrow ? " (tomorrow)" : "");
@@ -994,6 +1343,7 @@ void printStatus() {
   slog("SENSOR", "wLvl %.2f fLvl %.2f moist %.2f soilPH %.2f fertPH %.2f TDS %.1f | pump %d res %s",
     s.waterLevel, s.fertLevel, s.soilMoist, s.soilPH, s.fertPH, s.fertTDS,
     s.isPumpOn, s.useReservoir);
+  if (schedState == SchedState::CORRUPT) slogw("SCHED", "stored schedules damaged: not saved, waiting for a new configuration");
 }
 
 
@@ -1161,6 +1511,81 @@ void onMasterCommand(const uint8_t *incomingData, int len, const uint8_t *sender
   sendCommandAck(m.cmdID, m.cmdType);
 }
 
+void sendConfigAck(uint8_t cfgID) {
+  slave_config_ack a = {};
+  WiFi.macAddress(a.srcAddr);
+  a.msgType = MSG_SLAVE_CONFIG_ACK;
+  a.cfgID = cfgID;
+  sendToMaster((uint8_t *)&a, sizeof(a));
+}
+
+// WiFi task: validate, de-duplicate, enqueue, ack. Applying happens in loop().
+void onMasterConfig(const uint8_t *incomingData, int len, const uint8_t *senderMac) {
+  if (len != sizeof(master_config)) {
+    slogw("CFG", "invalid master_config size: %d (expected %u)", len, (unsigned)sizeof(master_config));
+    return;
+  }
+  if (!master_found || memcmp(senderMac, master_mac, 6) != 0) {
+    slogw("CFG", "config from unknown sender ignored");
+    return;
+  }
+
+  const master_config *m = (const master_config *)incomingData;   // packed struct of bytes, safe to read in place
+  uint8_t self[6];
+  WiFi.macAddress(self);
+  if (memcmp(m->dstAddr, self, 6) != 0 || m->slaveID != slaveID) {
+    slogw("CFG", "config not addressed to this slave");
+    return;
+  }
+
+  // only touched from this callback, so no lock is needed
+  static bool          seenUsed[CMD_DEDUP_N] = {};
+  static uint8_t       seenId[CMD_DEDUP_N]   = {};
+  static unsigned long seenMs[CMD_DEDUP_N]   = {};
+  static uint8_t       seenNext = 0;
+
+  uint8_t cfgID = m->cfgID;
+  unsigned long now = millis();
+  for (uint8_t i = 0; i < CMD_DEDUP_N; i++) {
+    if (seenUsed[i] && seenId[i] == cfgID && now - seenMs[i] < CMD_DEDUP_WINDOW_MS) {
+      slogd("CFG", "#%u duplicate, ack re-sent", cfgID);
+      sendConfigAck(cfgID);
+      return;
+    }
+  }
+
+  PendingCfg p = {};
+  p.cfgID = cfgID;
+  memcpy(p.buffer, m->configBuffer, sizeof(p.buffer) - 1);   // last byte stays '\0'
+  if (xQueueSend(cfgQueue, &p, 0) != pdTRUE) {
+    slogw("CFG", "queue full, #%u not acked (master will retry)", cfgID);
+    return;
+  }
+
+  seenUsed[seenNext] = true;
+  seenId[seenNext] = cfgID;
+  seenMs[seenNext] = now;
+  seenNext = (seenNext + 1) % CMD_DEDUP_N;
+
+  slog("CFG", "#%u accepted", cfgID);
+  sendConfigAck(cfgID);
+}
+
+void onMasterSyncReply(const uint8_t *incomingData, int len, const uint8_t *senderMac) {
+  if (len != sizeof(master_sync_reply)) {
+    slogw("SYNC", "invalid master_sync_reply size: %d", len);
+    return;
+  }
+  if (!master_found || memcmp(senderMac, master_mac, 6) != 0) return;
+
+  const master_sync_reply *r = (const master_sync_reply *)incomingData;
+  uint8_t self[6];
+  WiFi.macAddress(self);
+  if (memcmp(r->dstAddr, self, 6) != 0 || r->slaveID != slaveID) return;
+
+  syncVerdictPending = r->verdict;
+}
+
 /* =====================================================
    ESP-NOW RECEIVE CALLBACK
    ===================================================== */
@@ -1186,6 +1611,14 @@ void onDataRecv( const esp_now_recv_info_t *info, const uint8_t *incomingData, i
 
     case MSG_MASTER_COMMAND:
       onMasterCommand(incomingData, len, info->src_addr);
+      break;
+
+    case MSG_MASTER_CONFIG:
+      onMasterConfig(incomingData, len, info->src_addr);
+      break;
+
+    case MSG_MASTER_SYNC_REPLY:
+      onMasterSyncReply(incomingData, len, info->src_addr);
       break;
     // add new message handler here
 
@@ -1232,6 +1665,12 @@ void setup() {
   cmdQueue = xQueueCreate(CMD_QUEUE_DEPTH, sizeof(PendingCmd));
   if (cmdQueue == NULL) {
     slogw("BOOT", "failed to create command queue");
+    while (true) delay(1000);
+  }
+
+  cfgQueue = xQueueCreate(CFG_QUEUE_DEPTH, sizeof(PendingCfg));
+  if (cfgQueue == NULL) {
+    slogw("BOOT", "failed to create config queue");
     while (true) delay(1000);
   }
 
@@ -1293,6 +1732,8 @@ void loop() {
     esp_wifi_set_channel(active_channel, WIFI_SECOND_CHAN_NONE);
     current_scan_channel = active_channel;
     lastRequestTime = millis();
+    syncDone = false;                                // report again after every (re)registration
+    lastSyncMs = millis() - SYNC_INT_MS + 2000;      // first report ~2 s after registering
     slogd("MASTER", "radio synced to master channel %d", active_channel);
   }
 
@@ -1309,6 +1750,8 @@ void loop() {
 
   maintainSchedule();
   processCommands();
+  processConfigs();
+  maintainSync();
   maintainStat();
 
   // read all sensors every NEW_INT and publish the snapshot
