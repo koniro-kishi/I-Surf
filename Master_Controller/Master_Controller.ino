@@ -77,10 +77,7 @@
 #define CFG_HUM_MIN_GAP         5
 
 
-// Communication between slave
-#define MIST_TEMP_MAX_AGE   3            // cycles; relayed misting temperature stays valid this long
-#define DUMMY_MISTING                    // comment out when the real misting slave exists
-#define DUMMY_MIST_TEMP     28.0f        // dummy misting air temperature (C)
+// Time validation
 #define MIN_VALID_EPOCH     1700000000UL // clock counts as set by NTP after Nov 2023
 
 // History aggregation
@@ -206,11 +203,9 @@ typedef struct __attribute__((packed)) {
   uint8_t slaveID;
   char slaveType[16];
   uint32_t reqTime;          // master millis() when polling, used as polling ID
-  float   airTemp;           // misting air temperature relayed by master (C)
-  uint8_t airTempValid;      // 1 = airTemp usable, 0 = slave must use its default
   uint32_t epoch;            // UTC epoch (second) from NTP; 0 = master time is invalid
 } master_request;
-static_assert(sizeof(master_request) == 43, "master_request size mismatch");
+static_assert(sizeof(master_request) == 38, "master_request size mismatch");
 
 // 3. Slave reading report
 typedef struct __attribute__((packed)) {
@@ -492,10 +487,6 @@ unsigned long cycleSentAt = 0;
 size_t cycleExpected = 0;      // number of slave when the cycle start
 uint32_t cycleCounter = 0;      // incremented every startCycle()
 time_t cycleReqEpoch = 0;       // wall-clock of cycleReqTime; 0 = clock not valid yet
-
-// misting air temperature relayed to slaves (dummy until the misting slave exists)
-float mistTemp = 0;
-uint32_t mistTempCycle = 0;     // cycleCounter when mistTemp was captured; 0 = never
 
 // Queue for task upload: item = char* in heap
 QueueHandle_t cloudQueue = NULL;
@@ -3137,16 +3128,6 @@ void queueLatestUpload() {
   free(buf);
 }
 
-// Capture the misting temperature at the end of a cycle; it is relayed in the NEXT cycle's requests.
-void updateMistTemp() {
-  #ifdef DUMMY_MISTING
-    mistTemp = DUMMY_MIST_TEMP;
-    mistTempCycle = cycleCounter;
-  #else
-    // real misting slave: read its temperature key from aggregate_rep["slaves"]
-  #endif
-}
-
 void finalizeCycle() {
   JsonObject slavesObj = aggregate_rep["slaves"].as<JsonObject>();
 
@@ -3160,7 +3141,6 @@ void finalizeCycle() {
   }
 
   cycleState = CycleState::IDLE;
-  updateMistTemp();
 
   if (cloudQueue == NULL) return;   // cloud inactive (incomplete config)
   if (wifiFlag == WifiState::CONNECTED) {
@@ -3352,9 +3332,6 @@ void loop() {
 
     startCycle((uint32_t)lastPolling);
 
-    // misting temperature captured at the previous cycle, valid for MIST_TEMP_MAX_AGE cycles
-    bool mistValid = (mistTempCycle != 0) && (cycleCounter - mistTempCycle <= MIST_TEMP_MAX_AGE);
-
     // Poll to each slave
     for (auto &slave : slaves) {
       // create message
@@ -3365,8 +3342,6 @@ void loop() {
       requestMessage.slaveID = slave.slaveID;
       strncpy(requestMessage.slaveType, slave.slaveType.c_str(), sizeof(requestMessage.slaveType) - 1);
       requestMessage.reqTime = (uint32_t)lastPolling;   // one timestamp for each polling cycle
-      requestMessage.airTemp = mistValid ? mistTemp : 0.0f;
-      requestMessage.airTempValid = mistValid ? 1 : 0;
       requestMessage.epoch = isTimeValid() ? (uint32_t)time(nullptr) : 0;
 
       Serial.printf("Requesting Slave #%d (", slave.slaveID);

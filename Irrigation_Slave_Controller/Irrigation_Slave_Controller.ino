@@ -39,7 +39,6 @@
 #define pin_FertPH 39
 #define pin_FertTDS 34
 #define pin_SoilMoist 33
-#define pin_SoilPH 32
 
 // Relay module polarity: this 2-channel module is ACTIVE-LOW (relay energizes when the pin is LOW)
 #define RELAY_ACTIVE_LOW  true
@@ -94,8 +93,8 @@ static_assert(sizeof(NVS_SCHEDULE_NAMESPACE) - 1 <= 15, "NVS namespace max 15 ch
 #define CMD_ST_FAILED       4
 
 // Commands
-#define ON_LIMIT_IRR_MS      60000UL    // TEST value; production 120000UL; 2 min
-#define OFF_TIME_IRR_MS      60000UL    // TEST value; production 1800000UL; 30 min
+#define ON_LIMIT_IRR_MS      120000UL   // 2 min
+#define OFF_TIME_IRR_MS      1800000UL  // 30 min
 #define CMD_DEDUP_N          8
 #define CMD_DEDUP_WINDOW_MS  30000UL     // same cmdID within this window = retry, not a new command
 #define CMD_QUEUE_DEPTH      4
@@ -162,11 +161,9 @@ typedef struct __attribute__((packed)) {
   uint8_t slaveID;
   char slaveType[16];
   uint32_t reqTime;          // master millis() when polling
-  float   airTemp;           // misting air temperature relayed by master (C)
-  uint8_t airTempValid;      // 1 = airTemp usable
   uint32_t epoch;            // UTC epoch (second) from NTP; 0 = master time is invalid
 } master_request;
-static_assert(sizeof(master_request) == 43, "master_request size mismatch");
+static_assert(sizeof(master_request) == 38, "master_request size mismatch");
 
 // 3. Slave reading report
 typedef struct __attribute__((packed)) {
@@ -292,7 +289,6 @@ typedef struct {
   float fertLevel;         // 0-1
   float fertTemp;          // C, NAN if the sensor failed
   float soilMoist;         // 0-1
-  float soilPH;
   float fertPH;
   float fertTDS;           // ppm
   bool  isPumpOn;          // true if either pump relay is HIGH
@@ -355,8 +351,6 @@ const int   AirValue     = 3500;  // raw ADC (0-4095) in dry air
 const int   WaterValue   = 1300;  // raw ADC in water/saturated soil
 const float fertPH_V7    = 2.50f; // volt at pH 7 (PH-4502C)
 const float fertPH_Slope = 0.18f; // volt per pH unit (V at pH4 minus V at pH7, divided by 3)
-const float soilPH_V7    = 2.50f; // PLACEHOLDER, sensor output unknown
-const float soilPH_Slope = 0.18f; // PLACEHOLDER
 const float tdsK         = 1.0f;  // TDS correction factor (standard solution / reading)
 const float default_temp = 25.0f; // default value used if temp sensor faild
 
@@ -453,9 +447,7 @@ SlaveState newSlaveState() {
 
   // 1. pH (single read)
   int fertPH_mV = readMedianMilliVolts(pin_FertPH, 1, 0);
-  int soilPH_mV = readMedianMilliVolts(pin_SoilPH, 1, 0);
   s.fertPH = round2(phFromMilliVolts(fertPH_mV, fertPH_V7, fertPH_Slope));
-  s.soilPH = round2(phFromMilliVolts(soilPH_mV, soilPH_V7, soilPH_Slope));
 
     // 2. Water temperature. Report NAN jika gagal; TDS use default_temp
   tempSensor.requestTemperatures();
@@ -484,10 +476,10 @@ SlaveState newSlaveState() {
   s.fertTDS = round2(readTDS(tds_mV, tdsTempC));
 
 #ifdef SENSOR_DEBUG
-    slog("SENSOR", "raw fertPH %dmV soilPH %dmV water %.1fcm fert %.1fcm soil %d temp %.1fC tds %dmV",
-      fertPH_mV, soilPH_mV, waterDist, fertDist, soilRaw, tdsTempC, tds_mV);
-    slog("SENSOR", "state wLvl %.2f fLvl %.2f moist %.2f soilPH %.2f fertPH %.2f TDS %.2f pump %d res %s",
-      s.waterLevel, s.fertLevel, s.soilMoist, s.soilPH, s.fertPH, s.fertTDS,
+    slog("SENSOR", "raw fertPH %dmV water %.1fcm fert %.1fcm soil %d temp %.1fC tds %dmV",
+      fertPH_mV, waterDist, fertDist, soilRaw, tdsTempC, tds_mV);
+    slog("SENSOR", "state wLvl %.2f fLvl %.2f moist %.2f fertPH %.2f TDS %.2f pump %d res %s",
+      s.waterLevel, s.fertLevel, s.soilMoist, s.fertPH, s.fertTDS,
       s.isPumpOn, s.useReservoir);
 #endif
 
@@ -509,7 +501,6 @@ void initSensorsAndRelays() {
   pinMode(pin_FertUS_Echo, INPUT);
 
   pinMode(pin_FertPH, INPUT);
-  pinMode(pin_SoilPH, INPUT);
   pinMode(pin_FertTDS, INPUT);
   pinMode(pin_SoilMoist, INPUT);
 
@@ -1340,8 +1331,8 @@ void printStatus() {
   s = slaveState;
   portEXIT_CRITICAL(&stateMux);
 
-  slog("SENSOR", "wLvl %.2f fLvl %.2f moist %.2f soilPH %.2f fertPH %.2f TDS %.1f | pump %d res %s",
-    s.waterLevel, s.fertLevel, s.soilMoist, s.soilPH, s.fertPH, s.fertTDS,
+  slog("SENSOR", "wLvl %.2f fLvl %.2f moist %.2f fertPH %.2f TDS %.1f | pump %d res %s",
+    s.waterLevel, s.fertLevel, s.soilMoist, s.fertPH, s.fertTDS,
     s.isPumpOn, s.useReservoir);
   if (schedState == SchedState::CORRUPT) slogw("SCHED", "stored schedules damaged: not saved, waiting for a new configuration");
 }
@@ -1422,7 +1413,6 @@ void onMasterRequest( const uint8_t *incomingData, int len) {
   report["waterLevel"]      = s.waterLevel;
   report["fertLevel"]       = s.fertLevel;
   report["soilMoist"]       = s.soilMoist;
-  report["soilPH"]          = s.soilPH;
   report["fertPH"]          = s.fertPH;
   report["fertTemp"]        = s.fertTemp;
   report["fertTDS"]         = s.fertTDS;

@@ -66,11 +66,9 @@ typedef struct __attribute__((packed)) {
   uint8_t slaveID;
   char slaveType[16];
   uint32_t reqTime;
-  float   airTemp;
-  uint8_t airTempValid;
   uint32_t epoch;
 } master_request;
-static_assert(sizeof(master_request) == 43, "master_request size mismatch");
+static_assert(sizeof(master_request) == 38, "master_request size mismatch");
 
 typedef struct __attribute__((packed)) {
   uint8_t srcAddr[6];
@@ -273,7 +271,7 @@ static void _onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int le
   else if (type == MSG_MASTER_REQUEST && len == (int)sizeof(master_request)) {
     if (!_found || memcmp(info->src_addr, _masterMac, 6) != 0) return;  // bukan dari master kita
     master_request r;
-    memcpy(&r, data, sizeof(r));   // epoch/airTemp diabaikan: misting tidak butuh
+    memcpy(&r, data, sizeof(r));   // epoch diabaikan: misting tidak butuh
     portENTER_CRITICAL(&_commMux);
     _reqTime = r.reqTime;
     _reqPending = true;
